@@ -1,0 +1,751 @@
+#![forbid(unsafe_code)]
+
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use serde_json::{Value, json};
+use spoticli_api::{RemotePlaylistItemsOutcome, SpotifyClient, parse_streaming_history_json};
+use spoticli_core::{ErrorCode, ItemKind};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+#[derive(Debug, Clone)]
+struct RecordedRequest {
+    method: String,
+    target: String,
+    auth: Option<String>,
+    body: String,
+}
+
+#[derive(Debug, Clone)]
+struct MockResponse {
+    status: u16,
+    reason: &'static str,
+    headers: Vec<(&'static str, String)>,
+    body: String,
+}
+
+impl MockResponse {
+    fn json(status: u16, reason: &'static str, payload: &Value) -> Self {
+        Self {
+            status,
+            reason,
+            headers: Vec::new(),
+            body: payload.to_string(),
+        }
+    }
+
+    fn ok_json(payload: &Value) -> Self {
+        Self::json(200, "OK", payload)
+    }
+
+    fn with_header(mut self, name: &'static str, value: impl Into<String>) -> Self {
+        self.headers.push((name, value.into()));
+        self
+    }
+}
+
+fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+async fn read_http_request(stream: &mut TcpStream) -> Option<RecordedRequest> {
+    let mut buf = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 2048];
+    let header_end;
+
+    loop {
+        let n = stream.read(&mut chunk).await.ok()?;
+        if n == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = find_subsequence(&buf, b"\r\n\r\n") {
+            header_end = pos + 4;
+            break;
+        }
+    }
+
+    let header_text = String::from_utf8_lossy(&buf[..header_end]);
+    let mut lines = header_text.split("\r\n");
+    let request_line = lines.next()?;
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next()?.to_owned();
+    let target = parts.next()?.to_owned();
+
+    let mut content_length = 0usize;
+    let mut auth = None;
+    for line in lines {
+        if let Some((name, value)) = line.split_once(':') {
+            if name.eq_ignore_ascii_case("content-length") {
+                content_length = value.trim().parse().unwrap_or(0);
+            } else if name.eq_ignore_ascii_case("authorization") {
+                auth = Some(value.trim().to_owned());
+            }
+        }
+    }
+
+    while buf.len() < header_end + content_length {
+        let n = stream.read(&mut chunk).await.ok()?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+
+    let body_end = (header_end + content_length).min(buf.len());
+    let body = String::from_utf8_lossy(&buf[header_end..body_end]).into_owned();
+
+    Some(RecordedRequest {
+        method,
+        target,
+        auth,
+        body,
+    })
+}
+
+async fn spawn_mock_server<F>(handler: F) -> (String, Arc<Mutex<Vec<RecordedRequest>>>)
+where
+    F: Fn(usize, &RecordedRequest) -> MockResponse + Send + Sync + 'static,
+{
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback listener");
+    let addr = listener.local_addr().expect("listener local addr");
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let recorded_bg = Arc::clone(&recorded);
+    let handler = Arc::new(handler);
+
+    tokio::spawn(async move {
+        let mut seq = 0usize;
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let Some(req) = read_http_request(&mut stream).await else {
+                continue;
+            };
+            let idx = seq;
+            seq += 1;
+            {
+                let mut guard = recorded_bg.lock().expect("lock recorded requests");
+                guard.push(req.clone());
+            }
+
+            let resp = handler(idx, &req);
+            let mut raw = format!(
+                "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
+                resp.status,
+                resp.reason,
+                resp.body.len()
+            );
+            for (k, v) in resp.headers {
+                use std::fmt::Write as _;
+                let _ = write!(raw, "{k}: {v}\r\n");
+            }
+            raw.push_str("\r\n");
+            raw.push_str(&resp.body);
+
+            let _ = stream.write_all(raw.as_bytes()).await;
+            let _ = stream.flush().await;
+            let _ = stream.shutdown().await;
+        }
+    });
+
+    (format!("http://{addr}"), recorded)
+}
+
+fn track_item_json(idx: usize, key: &str) -> Value {
+    json!({
+        "added_at": format!("2026-01-{:02}T12:00:00Z", (idx % 28) + 1),
+        "is_local": false,
+        key: {
+            "type": "track",
+            "id": format!("trk_{idx:03}"),
+            "uri": format!("spotify:track:trk_{idx:03}"),
+            "name": format!("Track {idx}"),
+            "is_local": false,
+            "is_playable": true,
+            "artists": [{"name": "Artist One"}, {"name": "Artist Two"}],
+            "album": {"name": "Album X", "release_date": "2024-06-15"},
+            "external_ids": {"isrc": format!("USXYZ24{:05}", idx)}
+        }
+    })
+}
+
+#[tokio::test]
+async fn fetch_playlist_items_paginates_55_mixed_items_across_two_pages() {
+    let (base_url, recorded) = spawn_mock_server(|_idx, req| {
+        if req.target == "/playlists/pl_mix/items?limit=50&offset=0" {
+            let mut items = Vec::with_capacity(50);
+            for i in 0..47 {
+                items.push(track_item_json(i, "item"));
+            }
+            items.push(json!({
+                "added_at": "2023-02-01T00:00:00Z",
+                "is_local": true,
+                "item": {
+                    "type": "track",
+                    "id": null,
+                    "uri": "spotify:local:Burial:Untrue:Archangel:240",
+                    "name": "Archangel (Vinyl Rip)",
+                    "is_local": true,
+                    "artists": [{"name": "Burial"}],
+                    "album": {"name": "Untrue"}
+                }
+            }));
+            items.push(json!({
+                "added_at": "2025-05-01T09:30:00Z",
+                "is_local": false,
+                "item": {
+                    "type": "episode",
+                    "id": "ep_42",
+                    "uri": "spotify:episode:ep_42",
+                    "name": "Episode 42",
+                    "release_date": "2025-04-29",
+                    "is_playable": true,
+                    "show": {"name": "Sound Cast", "publisher": "Wave Media"}
+                }
+            }));
+            items.push(json!({
+                "added_at": "2020-07-01T00:00:00Z",
+                "is_local": false,
+                "item": null
+            }));
+            MockResponse::ok_json(&json!({
+                "snapshot_id": "snap_55",
+                "total": 55,
+                "next": "https://api.spotify.com/v1/playlists/pl_mix/items?limit=50&offset=50",
+                "items": items
+            }))
+        } else if req.target == "/playlists/pl_mix/items?limit=50&offset=50" {
+            let items = vec![
+                track_item_json(50, "track"),
+                track_item_json(51, "track"),
+                track_item_json(52, "item"),
+                track_item_json(53, "item"),
+                json!({
+                    "added_at": "2019-01-01T00:00:00Z",
+                    "is_local": false,
+                    "track": null
+                }),
+            ];
+            MockResponse::ok_json(&json!({
+                "total": 55,
+                "next": null,
+                "items": items
+            }))
+        } else {
+            MockResponse::json(404, "Not Found", &json!({"error": "unexpected target"}))
+        }
+    })
+    .await;
+
+    let client = SpotifyClient::with_base_url(&base_url, "test-token").expect("build client");
+    let outcome = client
+        .fetch_playlist_items("pl_mix")
+        .await
+        .expect("fetch paginated items");
+
+    let RemotePlaylistItemsOutcome::Hydrated { snapshot_id, items } = outcome else {
+        panic!("expected Hydrated outcome");
+    };
+    assert_eq!(snapshot_id.as_deref(), Some("snap_55"));
+    assert_eq!(items.len(), 55);
+
+    assert_eq!(items[0].kind, ItemKind::Track);
+    assert_eq!(items[0].track_id.as_deref(), Some("trk_000"));
+    assert_eq!(items[0].artist, "Artist One, Artist Two");
+    assert_eq!(items[0].album, "Album X");
+    assert_eq!(items[0].year, Some(2024));
+    assert_eq!(items[0].isrc.as_deref(), Some("USXYZ2400000"));
+    assert_eq!(items[0].playable, Some(true));
+
+    assert_eq!(items[47].kind, ItemKind::Local);
+    assert_eq!(items[47].track_id, None);
+    assert_eq!(
+        items[47].uri.as_deref(),
+        Some("spotify:local:Burial:Untrue:Archangel:240")
+    );
+    assert_eq!(items[47].title, "Archangel (Vinyl Rip)");
+
+    assert_eq!(items[48].kind, ItemKind::Episode);
+    assert_eq!(items[48].track_id.as_deref(), Some("ep_42"));
+    assert_eq!(items[48].artist, "Wave Media");
+    assert_eq!(items[48].album, "Sound Cast");
+    assert_eq!(items[48].year, Some(2025));
+
+    assert_eq!(items[49].kind, ItemKind::Unavailable);
+    assert_eq!(items[49].track_id, None);
+    assert_eq!(items[49].uri, None);
+    assert_eq!(items[49].playable, Some(false));
+
+    assert_eq!(items[50].kind, ItemKind::Track);
+    assert_eq!(items[50].track_id.as_deref(), Some("trk_050"));
+    assert_eq!(items[54].kind, ItemKind::Unavailable);
+
+    let reqs = recorded.lock().expect("lock recorded");
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(reqs[0].method, "GET");
+    assert_eq!(reqs[0].target, "/playlists/pl_mix/items?limit=50&offset=0");
+    assert_eq!(reqs[0].auth.as_deref(), Some("Bearer test-token"));
+    assert_eq!(reqs[1].target, "/playlists/pl_mix/items?limit=50&offset=50");
+}
+
+#[tokio::test]
+async fn fetch_playlist_items_returns_restricted_on_403() {
+    let (base_url, recorded) = spawn_mock_server(|_idx, _req| {
+        MockResponse::json(
+            403,
+            "Forbidden",
+            &json!({"error": {"status": 403, "message": "Forbidden in Development Mode"}}),
+        )
+    })
+    .await;
+
+    let client = SpotifyClient::with_base_url(&base_url, "test-token").expect("build client");
+    let outcome = client
+        .fetch_playlist_items("37i9dQZF1DXcBWIGoYBM5M")
+        .await
+        .expect("403 must map to Restricted, not Err");
+
+    assert_eq!(outcome, RemotePlaylistItemsOutcome::Restricted);
+    let reqs = recorded.lock().expect("lock recorded");
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(
+        reqs[0].target,
+        "/playlists/37i9dQZF1DXcBWIGoYBM5M/items?limit=50&offset=0"
+    );
+}
+
+#[tokio::test]
+async fn retry_after_429_retries_automatically_and_succeeds_on_second_attempt() {
+    let (base_url, recorded) = spawn_mock_server(|idx, _req| {
+        if idx == 0 {
+            MockResponse::json(429, "Too Many Requests", &json!({"error": "rate_limited"}))
+                .with_header("Retry-After", "1")
+        } else {
+            MockResponse::ok_json(&json!({
+                "snapshot_id": "snap_after_retry",
+                "next": null,
+                "items": [track_item_json(1, "item")]
+            }))
+        }
+    })
+    .await;
+
+    let client = SpotifyClient::with_base_url(&base_url, "test-token").expect("build client");
+    let started = Instant::now();
+    let outcome = client
+        .fetch_playlist_items("pl_retry")
+        .await
+        .expect("should succeed after 429 retry");
+    let elapsed = started.elapsed();
+
+    assert!(
+        elapsed.as_millis() >= 900,
+        "expected ~1s Retry-After sleep, elapsed={elapsed:?}"
+    );
+    let RemotePlaylistItemsOutcome::Hydrated { snapshot_id, items } = outcome else {
+        panic!("expected Hydrated outcome after retry");
+    };
+    assert_eq!(snapshot_id.as_deref(), Some("snap_after_retry"));
+    assert_eq!(items.len(), 1);
+
+    let reqs = recorded.lock().expect("lock recorded");
+    assert_eq!(reqs.len(), 2);
+}
+
+#[tokio::test]
+async fn retry_after_429_enforces_max_sleep_threshold_and_retry_cap() {
+    let (long_url, long_recorded) = spawn_mock_server(|_idx, _req| {
+        MockResponse::json(429, "Too Many Requests", &json!({"error": "rate_limited"}))
+            .with_header("Retry-After", "10")
+    })
+    .await;
+
+    let long_client = SpotifyClient::with_base_url(&long_url, "test-token").expect("build client");
+    let started = Instant::now();
+    let err = long_client
+        .list_user_playlists()
+        .await
+        .expect_err("Retry-After > 2s must return ERateLimited without sleeping");
+    assert!(
+        started.elapsed().as_secs() < 2,
+        "must not sleep when Retry-After > 2s"
+    );
+    assert_eq!(err.code, ErrorCode::ERateLimited);
+    assert_eq!(err.retry_after_s, Some(10));
+    assert_eq!(long_recorded.lock().expect("lock").len(), 1);
+
+    let (cap_url, cap_recorded) = spawn_mock_server(|_idx, _req| {
+        MockResponse::json(429, "Too Many Requests", &json!({"error": "rate_limited"}))
+            .with_header("Retry-After", "0")
+    })
+    .await;
+
+    let cap_client = SpotifyClient::with_base_url(&cap_url, "test-token").expect("build client");
+    let err = cap_client
+        .list_user_playlists()
+        .await
+        .expect_err("must stop after 2 automatic retries");
+    assert_eq!(err.code, ErrorCode::ERateLimited);
+    assert_eq!(err.retry_after_s, Some(0));
+    assert_eq!(cap_recorded.lock().expect("lock").len(), 3);
+}
+
+#[tokio::test]
+async fn save_library_uris_batches_45_uris_into_two_requests() {
+    let (base_url, recorded) =
+        spawn_mock_server(|_idx, _req| MockResponse::ok_json(&json!({}))).await;
+
+    let client = SpotifyClient::with_base_url(&base_url, "test-token").expect("build client");
+    let uris: Vec<String> = (0..45)
+        .map(|i| format!("spotify:track:lib_{i:03}"))
+        .collect();
+
+    let calls = client
+        .save_library_uris(&uris)
+        .await
+        .expect("save library uris");
+    assert_eq!(calls, 2);
+
+    let reqs = recorded.lock().expect("lock recorded");
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(reqs[0].method, "PUT");
+    assert_eq!(reqs[1].method, "PUT");
+
+    let first_uris = reqs[0]
+        .target
+        .strip_prefix("/me/library?uris=")
+        .expect("batch 1 target prefix");
+    let second_uris = reqs[1]
+        .target
+        .strip_prefix("/me/library?uris=")
+        .expect("batch 2 target prefix");
+    assert_eq!(first_uris.split(',').count(), 40);
+    assert_eq!(second_uris.split(',').count(), 5);
+    assert!(first_uris.contains("spotify%3Atrack%3Alib_000"));
+    assert!(second_uris.contains("spotify%3Atrack%3Alib_044"));
+}
+
+#[tokio::test]
+async fn list_user_playlists_paginates_across_pages() {
+    let (base_url, recorded) = spawn_mock_server(|_idx, req| {
+        if req.target == "/me/playlists?limit=50&offset=0" {
+            MockResponse::ok_json(&json!({
+                "next": "https://api.spotify.com/v1/me/playlists?limit=50&offset=2",
+                "items": [
+                    {
+                        "id": "pl_1",
+                        "name": "Late Night",
+                        "description": null,
+                        "owner": {"id": "user_me"},
+                        "collaborative": false,
+                        "public": false,
+                        "snapshot_id": "snap_1",
+                        "items": {"total": 18}
+                    },
+                    null
+                ]
+            }))
+        } else if req.target == "/me/playlists?limit=50&offset=2" {
+            MockResponse::ok_json(&json!({
+                "next": null,
+                "items": [
+                    {
+                        "id": "pl_2",
+                        "name": "Shared Crate",
+                        "description": "Collab mix",
+                        "owner": {"id": "friend_1"},
+                        "collaborative": true,
+                        "public": null,
+                        "snapshot_id": "snap_2",
+                        "tracks": {"total": 7}
+                    }
+                ]
+            }))
+        } else {
+            MockResponse::json(404, "Not Found", &json!({"error": "unexpected"}))
+        }
+    })
+    .await;
+
+    let client = SpotifyClient::with_base_url(&base_url, "test-token").expect("build client");
+    let playlists = client.list_user_playlists().await.expect("list playlists");
+
+    assert_eq!(playlists.len(), 2);
+    assert_eq!(playlists[0].id, "pl_1");
+    assert_eq!(playlists[0].description, "");
+    assert_eq!(playlists[0].owner_id, "user_me");
+    assert!(!playlists[0].collaborative);
+    assert_eq!(playlists[0].public, Some(false));
+    assert_eq!(playlists[0].tracks_total, Some(18));
+
+    assert_eq!(playlists[1].id, "pl_2");
+    assert_eq!(playlists[1].description, "Collab mix");
+    assert_eq!(playlists[1].owner_id, "friend_1");
+    assert!(playlists[1].collaborative);
+    assert_eq!(playlists[1].public, None);
+    assert_eq!(playlists[1].tracks_total, Some(7));
+
+    assert_eq!(recorded.lock().expect("lock").len(), 2);
+}
+
+#[tokio::test]
+async fn playlist_write_methods_chunk_and_forward_snapshots() {
+    let (base_url, recorded) = spawn_mock_server(|idx, _req| {
+        MockResponse::ok_json(&json!({"snapshot_id": format!("snap_{}", idx + 1)}))
+    })
+    .await;
+
+    let client = SpotifyClient::with_base_url(&base_url, "test-token").expect("build client");
+    let uris: Vec<String> = (0..105)
+        .map(|i| format!("spotify:track:w_{i:03}"))
+        .collect();
+
+    let add_snap = client
+        .add_playlist_items("pl_edit", &uris, Some(3))
+        .await
+        .expect("add playlist items");
+    assert_eq!(add_snap.as_deref(), Some("snap_2"));
+
+    let del_snap = client
+        .delete_playlist_uris("pl_edit", &uris, Some("snap_init"))
+        .await
+        .expect("delete playlist uris");
+    assert_eq!(del_snap.as_deref(), Some("snap_4"));
+
+    let move_snap = client
+        .range_move_playlist_item("pl_edit", 10, 2, 3, Some("snap_4"))
+        .await
+        .expect("range move item");
+    assert_eq!(move_snap.as_deref(), Some("snap_5"));
+
+    client
+        .update_playlist_details("pl_edit", Some("Renamed"), None, Some(false))
+        .await
+        .expect("update playlist details");
+
+    let reqs = recorded.lock().expect("lock recorded");
+    assert_eq!(reqs.len(), 6);
+
+    assert_eq!(reqs[0].method, "POST");
+    assert_eq!(reqs[0].target, "/playlists/pl_edit/items");
+    let add_body_0: Value = serde_json::from_str(&reqs[0].body).expect("parse add chunk 0");
+    assert_eq!(
+        add_body_0["uris"].as_array().expect("uris array").len(),
+        100
+    );
+    assert_eq!(add_body_0["position"], json!(3));
+
+    let add_body_1: Value = serde_json::from_str(&reqs[1].body).expect("parse add chunk 1");
+    assert_eq!(add_body_1["uris"].as_array().expect("uris array").len(), 5);
+    assert_eq!(add_body_1["position"], json!(103));
+
+    assert_eq!(reqs[2].method, "DELETE");
+    assert_eq!(reqs[2].target, "/playlists/pl_edit/items");
+    let del_body_0: Value = serde_json::from_str(&reqs[2].body).expect("parse del chunk 0");
+    assert_eq!(
+        del_body_0["items"].as_array().expect("items array").len(),
+        100
+    );
+    assert_eq!(del_body_0["items"][0]["uri"], json!("spotify:track:w_000"));
+    assert_eq!(del_body_0["snapshot_id"], json!("snap_init"));
+
+    let del_body_1: Value = serde_json::from_str(&reqs[3].body).expect("parse del chunk 1");
+    assert_eq!(
+        del_body_1["items"].as_array().expect("items array").len(),
+        5
+    );
+    assert_eq!(del_body_1["snapshot_id"], json!("snap_3"));
+
+    assert_eq!(reqs[4].method, "PUT");
+    assert_eq!(reqs[4].target, "/playlists/pl_edit/items");
+    let move_body: Value = serde_json::from_str(&reqs[4].body).expect("parse move body");
+    assert_eq!(
+        move_body,
+        json!({
+            "range_start": 10,
+            "insert_before": 2,
+            "range_length": 3,
+            "snapshot_id": "snap_4"
+        })
+    );
+
+    assert_eq!(reqs[5].method, "PUT");
+    assert_eq!(reqs[5].target, "/playlists/pl_edit");
+    let update_body: Value = serde_json::from_str(&reqs[5].body).expect("parse update body");
+    assert_eq!(update_body, json!({"name": "Renamed", "public": false}));
+}
+
+#[tokio::test]
+async fn fetch_liked_tracks_stops_early_when_watermark_matches() {
+    let (base_url, recorded) = spawn_mock_server(|_idx, req| {
+        if req.target == "/me/tracks?limit=50&offset=0" {
+            MockResponse::ok_json(&json!({
+                "total": 120,
+                "next": "https://api.spotify.com/v1/me/tracks?limit=50&offset=3",
+                "items": [
+                    {
+                        "added_at": "2026-03-03T10:00:00Z",
+                        "track": {
+                            "type": "track",
+                            "id": "liked_new_1",
+                            "uri": "spotify:track:liked_new_1",
+                            "name": "Fresh One",
+                            "artists": [{"name": "Band A"}],
+                            "album": {"name": "LP 1", "release_date": "2026-01-01"}
+                        }
+                    },
+                    {
+                        "added_at": "2026-03-02T10:00:00Z",
+                        "track": {
+                            "type": "track",
+                            "id": "liked_new_2",
+                            "uri": "spotify:track:liked_new_2",
+                            "name": "Fresh Two",
+                            "artists": [{"name": "Band B"}],
+                            "album": {"name": "LP 2", "release_date": "2025-11-01"}
+                        }
+                    },
+                    {
+                        "added_at": "2026-03-01T10:00:00Z",
+                        "track": {
+                            "type": "track",
+                            "id": "liked_wm",
+                            "uri": "spotify:track:liked_wm",
+                            "name": "Watermark Song",
+                            "artists": [{"name": "Band C"}],
+                            "album": {"name": "LP 3", "release_date": "2024-01-01"}
+                        }
+                    }
+                ]
+            }))
+        } else {
+            MockResponse::ok_json(&json!({
+                "total": 120,
+                "next": null,
+                "items": [
+                    {
+                        "added_at": "2026-02-01T10:00:00Z",
+                        "track": {
+                            "type": "track",
+                            "id": "liked_older",
+                            "uri": "spotify:track:liked_older",
+                            "name": "Older Song",
+                            "artists": [{"name": "Band D"}],
+                            "album": {"name": "LP 4", "release_date": "2020-01-01"}
+                        }
+                    }
+                ]
+            }))
+        }
+    })
+    .await;
+
+    let client = SpotifyClient::with_base_url(&base_url, "test-token").expect("build client");
+    let hit = client
+        .fetch_liked_tracks(Some(("liked_wm", "2026-03-01T10:00:00Z")))
+        .await
+        .expect("watermark sync");
+    assert!(hit.hit_watermark);
+    assert_eq!(hit.total, 120);
+    assert_eq!(hit.items.len(), 2);
+    assert_eq!(hit.items[0].track_id.as_deref(), Some("liked_new_1"));
+    assert_eq!(hit.items[1].track_id.as_deref(), Some("liked_new_2"));
+    assert_eq!(recorded.lock().expect("lock").len(), 1);
+
+    let miss = client
+        .fetch_liked_tracks(Some(("deleted_wm", "2025-01-01T00:00:00Z")))
+        .await
+        .expect("watermark miss falls back to full scan");
+    assert!(!miss.hit_watermark);
+    assert_eq!(miss.total, 120);
+    assert_eq!(miss.items.len(), 4);
+    assert_eq!(recorded.lock().expect("lock").len(), 3);
+}
+
+#[test]
+fn parse_streaming_history_json_computes_exact_plays_skips_and_ordering() {
+    let raw = r#"[
+        {
+            "ts": "2025-02-10T14:00:00Z",
+            "ms_played": 210000,
+            "spotify_track_uri": "spotify:track:trk_b",
+            "reason_end": "trackdone"
+        },
+        {
+            "ts": "2025-02-12T18:30:00Z",
+            "ms_played": 45000,
+            "spotify_track_uri": "spotify:track:trk_b",
+            "reason_end": "fwdbtn"
+        },
+        {
+            "ts": "2025-01-01T08:00:00Z",
+            "ms_played": 215000,
+            "spotify_track_uri": "spotify:track:trk_a",
+            "reason_end": "trackdone"
+        },
+        {
+            "ts": "2025-01-05T09:00:00Z",
+            "ms_played": 30000,
+            "spotify_track_uri": "spotify:track:trk_a",
+            "reason_end": "endplay"
+        },
+        {
+            "ts": "2025-01-03T10:00:00Z",
+            "ms_played": 12000,
+            "spotify_track_uri": "spotify:track:trk_a",
+            "reason_end": "fwdbtn"
+        },
+        {
+            "ts": "2025-01-04T11:00:00Z",
+            "ms_played": 5000,
+            "spotify_track_uri": "spotify:track:trk_a",
+            "reason_end": "endplay"
+        },
+        {
+            "ts": "2025-01-02T07:00:00Z",
+            "ms_played": 180000,
+            "spotify_track_uri": "spotify:track:trk_a",
+            "reason_end": "trackdone"
+        },
+        {
+            "ts": "2025-01-06T00:00:00Z",
+            "ms_played": 900000,
+            "spotify_track_uri": null,
+            "reason_end": "trackdone"
+        },
+        {
+            "ts": "2025-01-07T00:00:00Z",
+            "ms_played": 600000,
+            "spotify_track_uri": "spotify:episode:ep_ignored",
+            "reason_end": "trackdone"
+        }
+    ]"#;
+
+    let stats = parse_streaming_history_json(raw).expect("parse streaming history");
+    assert_eq!(stats.len(), 2);
+
+    assert_eq!(stats[0].track_id, "trk_a");
+    assert_eq!(stats[0].uri, "spotify:track:trk_a");
+    assert_eq!(stats[0].plays, 3);
+    assert_eq!(stats[0].skips, 2);
+    assert!((stats[0].skip_rate - 0.4).abs() < 1e-9);
+    assert_eq!(
+        stats[0].last_played_at.as_deref(),
+        Some("2025-01-05T09:00:00Z")
+    );
+
+    assert_eq!(stats[1].track_id, "trk_b");
+    assert_eq!(stats[1].uri, "spotify:track:trk_b");
+    assert_eq!(stats[1].plays, 2);
+    assert_eq!(stats[1].skips, 1);
+    assert!((stats[1].skip_rate - 0.5).abs() < 1e-9);
+    assert_eq!(
+        stats[1].last_played_at.as_deref(),
+        Some("2025-02-12T18:30:00Z")
+    );
+
+    let err = parse_streaming_history_json("{not-an-array")
+        .expect_err("malformed JSON must return EBadArg");
+    assert_eq!(err.code, ErrorCode::EBadArg);
+}

@@ -5,6 +5,10 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme = "../../README.md"
 description = "SQLite WAL + FTS5 local library mirror, views, occurrences, sets, and ledger for spoticli"
 
 [lints]

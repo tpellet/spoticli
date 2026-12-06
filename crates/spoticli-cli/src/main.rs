@@ -1,7 +1,7 @@
 use std::io::Write;
 
 fn main() {
-    let out = spoticli_cli::run_from_iter(std::env::args());
+    let out = spoticli::run_from_iter(std::env::args());
     if !out.stdout.is_empty() {
         let _ = std::io::stdout().write_all(out.stdout.as_bytes());
     }

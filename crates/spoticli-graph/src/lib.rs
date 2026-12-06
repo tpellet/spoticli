@@ -1,7 +1,11 @@
-use std::collections::{HashMap, HashSet};
+#![forbid(unsafe_code)]
+
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
-use spoticli_core::{Coverage, ItemKind, OccurrenceRow, PlaylistRecord, Result};
+use spoticli_core::{
+    Coverage, ErrorCode, ItemKind, OccurrenceRow, PlaylistRecord, Result, SpotiError,
+};
 use spoticli_store::Store;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,6 +59,61 @@ pub struct ClusterRun {
     pub boundary_occurrences: Vec<String>,
     pub clusters: Vec<ClusterCard>,
     pub assignments: HashMap<String, usize>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DedupeBy {
+    Uri,
+    Isrc,
+    FuzzySignature,
+}
+
+impl DedupeBy {
+    pub fn parse_str(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "uri" => Ok(Self::Uri),
+            "isrc" => Ok(Self::Isrc),
+            "fuzzy" | "fuzzy_signature" | "signature" => Ok(Self::FuzzySignature),
+            other => Err(SpotiError::new(
+                ErrorCode::EBadArg,
+                format!("unknown dedupe key `{other}` (expected uri|isrc|fuzzy)"),
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeepOccurrence {
+    First,
+    Last,
+    OldestAdded,
+}
+
+impl KeepOccurrence {
+    pub fn parse_str(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "first" => Ok(Self::First),
+            "last" => Ok(Self::Last),
+            "oldest" | "oldest_added" => Ok(Self::OldestAdded),
+            other => Err(SpotiError::new(
+                ErrorCode::EBadArg,
+                format!("unknown keep policy `{other}` (expected first|last|oldest)"),
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BoundaryCandidate {
+    pub occ: String,
+    pub artist: String,
+    pub title: String,
+    pub tags: Vec<String>,
+    pub bpm: Option<f64>,
+    pub assigned_group: usize,
+    pub margin: f64,
 }
 
 /// Computes minimal single-item range moves via Longest Increasing Subsequence (LIS)
@@ -389,13 +448,12 @@ pub fn cluster_occurrences(
         if members.is_empty() {
             continue;
         }
-        let cohesion =
-            members.iter().map(|r| cent.similarity(r)).sum::<f64>() / members.len() as f64;
-        let top_tags = top_counts(members.iter().flat_map(|r| r.tags.iter().cloned()), 3);
-        let top_artists = top_counts(members.iter().map(|r| r.artist.clone()), 3);
-        let mut bpms: Vec<f64> = members.iter().filter_map(|r| r.bpm).collect();
-        bpms.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        let median_bpm = (!bpms.is_empty()).then(|| bpms[bpms.len() / 2]);
+        let top_tags = top_counts_ref(
+            members
+                .iter()
+                .flat_map(|r| r.tags.iter().map(String::as_str)),
+            3,
+        );
         let label_hint = if !seed_playlists.is_empty() {
             seed_label.clone()
         } else if !top_tags.is_empty() {
@@ -403,23 +461,7 @@ pub fn cluster_occurrences(
         } else {
             seed_label.clone()
         };
-        let exemplars = members
-            .iter()
-            .take(3)
-            .map(|r| format!("{} — {}", r.artist, r.title))
-            .collect();
-
-        cards.push(ClusterCard {
-            group,
-            handle: format!("c:{run_id}.{group}"),
-            count: members.len(),
-            cohesion: round3(cohesion),
-            label_hint,
-            top_tags,
-            top_artists,
-            median_bpm,
-            exemplars,
-        });
+        cards.push(build_cluster_card(run_id, group, members, cent, label_hint));
     }
 
     let assigned_occurrences = rows.len().saturating_sub(held_occurrences);
@@ -435,9 +477,695 @@ pub fn cluster_occurrences(
     }
 }
 
+/// Plans occurrence-safe playlist deduplication removals.
+///
+/// - Never marks `ItemKind::Local` or `ItemKind::Unavailable` occurrences for removal.
+/// - Deterministically groups matching `Track`/`Episode` occurrences by `by`, keeps
+///   exactly one survivor according to `keep`, and returns all redundant `occ` IDs
+///   sorted in ascending position order.
+pub fn plan_dedupe_removals(
+    rows: &[OccurrenceRow],
+    isrc_by_uri: &BTreeMap<String, String>,
+    by: DedupeBy,
+    keep: KeepOccurrence,
+) -> Vec<String> {
+    let mut groups: BTreeMap<String, Vec<(usize, &OccurrenceRow)>> = BTreeMap::new();
+
+    for (slice_idx, row) in rows.iter().enumerate() {
+        if !matches!(row.kind, ItemKind::Track | ItemKind::Episode) {
+            continue;
+        }
+        let Some(key) = dedupe_key(row, isrc_by_uri, by) else {
+            continue;
+        };
+        groups.entry(key).or_default().push((slice_idx, row));
+    }
+
+    let mut removals: Vec<(usize, usize, String)> = Vec::new();
+    for members in groups.into_values() {
+        if members.len() <= 1 {
+            continue;
+        }
+        let survivor_pos = select_dedupe_survivor(&members, keep);
+        for (idx, (slice_idx, row)) in members.into_iter().enumerate() {
+            if idx != survivor_pos {
+                removals.push((row.pos, slice_idx, row.occ.clone()));
+            }
+        }
+    }
+
+    removals.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    removals.into_iter().map(|(_, _, occ)| occ).collect()
+}
+
+/// Returns up to `limit` ambiguous boundary occurrences (plus `held` track occurrences
+/// when fewer than `limit` boundary occurrences exist) ordered by lowest top-2 margin first.
+pub fn boundary_candidates(
+    run: &ClusterRun,
+    rows: &[OccurrenceRow],
+    limit: usize,
+) -> Vec<BoundaryCandidate> {
+    if limit == 0 {
+        return Vec::new();
+    }
+
+    let row_by_occ: HashMap<&str, &OccurrenceRow> =
+        rows.iter().map(|r| (r.occ.as_str(), r)).collect();
+
+    let mut group_members: BTreeMap<usize, Vec<&OccurrenceRow>> = BTreeMap::new();
+    for row in rows {
+        let group = run.assignments.get(&row.occ).copied().unwrap_or(0);
+        if group > 0 {
+            group_members.entry(group).or_default().push(row);
+        }
+    }
+    let centroids: Vec<(usize, Centroid)> = group_members
+        .into_iter()
+        .map(|(g, members)| (g, Centroid::from_row_refs(&members)))
+        .collect();
+
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut primary: Vec<(usize, BoundaryCandidate)> = Vec::new();
+
+    for occ in &run.boundary_occurrences {
+        let Some(&row) = row_by_occ.get(occ.as_str()) else {
+            continue;
+        };
+        if row.kind != ItemKind::Track || !seen.insert(row.occ.as_str()) {
+            continue;
+        }
+        let assigned_group = run.assignments.get(&row.occ).copied().unwrap_or(0);
+        let margin = compute_centroid_margin(&centroids, row);
+        primary.push((
+            row.pos,
+            BoundaryCandidate {
+                occ: row.occ.clone(),
+                artist: row.artist.clone(),
+                title: row.title.clone(),
+                tags: row.tags.clone(),
+                bpm: row.bpm,
+                assigned_group,
+                margin,
+            },
+        ));
+    }
+
+    primary.sort_by(|a, b| {
+        a.1.margin
+            .total_cmp(&b.1.margin)
+            .then_with(|| a.0.cmp(&b.0))
+            .then_with(|| a.1.occ.cmp(&b.1.occ))
+    });
+
+    let mut out: Vec<BoundaryCandidate> = primary
+        .into_iter()
+        .take(limit)
+        .map(|(_, cand)| cand)
+        .collect();
+
+    if out.len() < limit {
+        let remaining = limit - out.len();
+        let mut held: Vec<(usize, BoundaryCandidate)> = Vec::new();
+        for row in rows {
+            if row.kind != ItemKind::Track || seen.contains(row.occ.as_str()) {
+                continue;
+            }
+            let assigned_group = run.assignments.get(&row.occ).copied().unwrap_or(0);
+            if assigned_group != 0 {
+                continue;
+            }
+            seen.insert(row.occ.as_str());
+            let margin = compute_centroid_margin(&centroids, row);
+            held.push((
+                row.pos,
+                BoundaryCandidate {
+                    occ: row.occ.clone(),
+                    artist: row.artist.clone(),
+                    title: row.title.clone(),
+                    tags: row.tags.clone(),
+                    bpm: row.bpm,
+                    assigned_group: 0,
+                    margin,
+                },
+            ));
+        }
+
+        held.sort_by(|a, b| {
+            a.1.margin
+                .total_cmp(&b.1.margin)
+                .then_with(|| a.0.cmp(&b.0))
+                .then_with(|| a.1.occ.cmp(&b.1.occ))
+        });
+
+        out.extend(held.into_iter().take(remaining).map(|(_, cand)| cand));
+    }
+
+    out
+}
+
+/// Applies manual or active-learning cluster assignment and label overrides to `run`.
+///
+/// Validates atomically before mutating: every overridden `occ` must exist in `rows`,
+/// and `ItemKind::Local` / `ItemKind::Unavailable` items may never be assigned to a
+/// non-zero group (they remain held in group `0`). Rebuilds `ClusterCard`s and maintains
+/// `run.input_occurrences == run.assigned_occurrences + run.held_occurrences`.
+pub fn apply_cluster_overrides(
+    run: &mut ClusterRun,
+    rows: &[OccurrenceRow],
+    overrides: &[(String, usize)],
+    label_overrides: &BTreeMap<usize, String>,
+) -> Result<()> {
+    let row_by_occ: HashMap<&str, &OccurrenceRow> =
+        rows.iter().map(|r| (r.occ.as_str(), r)).collect();
+
+    for (occ, target_group) in overrides {
+        let Some(&row) = row_by_occ.get(occ.as_str()) else {
+            return Err(SpotiError::new(
+                ErrorCode::ENotFound,
+                format!("occurrence `{occ}` not found in cluster source rows"),
+            ));
+        };
+        if *target_group != 0 {
+            match row.kind {
+                ItemKind::Local => {
+                    return Err(SpotiError::new(
+                        ErrorCode::ELocalUnrepresentable,
+                        format!(
+                            "cannot assign local occurrence `{occ}` to non-zero group {target_group}; local items must remain held in group 0"
+                        ),
+                    ));
+                }
+                ItemKind::Unavailable => {
+                    return Err(SpotiError::new(
+                        ErrorCode::EBadArg,
+                        format!(
+                            "cannot assign unavailable occurrence `{occ}` to non-zero group {target_group}; unavailable items must remain held in group 0"
+                        ),
+                    ));
+                }
+                ItemKind::Track | ItemKind::Episode => {}
+            }
+        }
+    }
+
+    let mut preserved_labels: BTreeMap<usize, String> = run
+        .clusters
+        .iter()
+        .map(|card| (card.group, card.label_hint.clone()))
+        .collect();
+    for (&group, label) in label_overrides {
+        let trimmed = label.trim();
+        if !trimmed.is_empty() {
+            preserved_labels.insert(group, trimmed.to_owned());
+        }
+    }
+
+    let mut overridden_occs: HashSet<&str> = HashSet::with_capacity(overrides.len());
+    for (occ, target_group) in overrides {
+        run.assignments.insert(occ.clone(), *target_group);
+        overridden_occs.insert(occ.as_str());
+    }
+
+    let mut buckets: BTreeMap<usize, Vec<&OccurrenceRow>> = BTreeMap::new();
+    let mut held_occurrences = 0usize;
+    let mut assigned_occurrences = 0usize;
+    let mut clean_assignments: HashMap<String, usize> = HashMap::with_capacity(rows.len());
+
+    for row in rows {
+        let group = if matches!(row.kind, ItemKind::Local | ItemKind::Unavailable) {
+            0
+        } else {
+            run.assignments.get(&row.occ).copied().unwrap_or(0)
+        };
+        clean_assignments.insert(row.occ.clone(), group);
+        if group == 0 {
+            held_occurrences += 1;
+        } else {
+            assigned_occurrences += 1;
+            buckets.entry(group).or_default().push(row);
+        }
+    }
+
+    run.assignments = clean_assignments;
+    run.boundary_occurrences.retain(|occ| {
+        !overridden_occs.contains(occ.as_str())
+            && run.assignments.get(occ).copied().unwrap_or(0) > 0
+    });
+
+    let mut cards = Vec::with_capacity(buckets.len());
+    for (group, members) in buckets {
+        let cent = Centroid::from_row_refs(&members);
+        let top_tags = top_counts_ref(
+            members
+                .iter()
+                .flat_map(|r| r.tags.iter().map(String::as_str)),
+            3,
+        );
+        let label_hint = preserved_labels.get(&group).cloned().unwrap_or_else(|| {
+            if top_tags.is_empty() {
+                format!("Cluster {group}")
+            } else {
+                top_tags.join(" / ")
+            }
+        });
+        cards.push(build_cluster_card(
+            run.run_id, group, &members, &cent, label_hint,
+        ));
+    }
+
+    run.input_occurrences = rows.len();
+    run.assigned_occurrences = assigned_occurrences;
+    run.held_occurrences = held_occurrences;
+    run.clusters = cards;
+
+    Ok(())
+}
+
+/// Sequences playlist occurrences into a DJ-style warmup -> peak -> cooldown energy arc.
+///
+/// - Warmup (~25%): ascending composite energy/BPM from lowest up toward median.
+/// - Peak (~50%): high-energy upper half ordered to minimize adjacent BPM jumps.
+/// - Cooldown (~25%): descending energy back down.
+/// - `Local` and `Unavailable` items are kept stably in their original relative order at the tail.
+/// - Always returns an exact permutation of `rows.iter().map(|r| r.occ.clone())`.
+pub fn sequence_energy_arc(rows: &[OccurrenceRow]) -> Vec<String> {
+    #[derive(Clone, Copy)]
+    struct ScoredItem {
+        orig_idx: usize,
+        composite: f64,
+        eff_bpm: f64,
+    }
+
+    let mut active: Vec<ScoredItem> = Vec::with_capacity(rows.len());
+    let mut tail: Vec<usize> = Vec::new();
+
+    for (orig_idx, row) in rows.iter().enumerate() {
+        if matches!(row.kind, ItemKind::Local | ItemKind::Unavailable) {
+            tail.push(orig_idx);
+        } else {
+            let composite = composite_energy_score(row);
+            let eff_bpm = row
+                .bpm
+                .filter(|b| b.is_finite())
+                .unwrap_or(60.0 + 120.0 * composite);
+            active.push(ScoredItem {
+                orig_idx,
+                composite,
+                eff_bpm,
+            });
+        }
+    }
+
+    active.sort_by(|a, b| {
+        a.composite
+            .total_cmp(&b.composite)
+            .then_with(|| a.eff_bpm.total_cmp(&b.eff_bpm))
+            .then_with(|| a.orig_idx.cmp(&b.orig_idx))
+    });
+
+    let mut ordered_indices: Vec<usize> = Vec::with_capacity(rows.len());
+
+    if active.len() <= 2 {
+        ordered_indices.extend(active.into_iter().map(|item| item.orig_idx));
+    } else {
+        let peak_count = (active.len() / 2).max(1);
+        let low_count = active.len() - peak_count;
+        let low = &active[..low_count];
+        let mut peak: Vec<ScoredItem> = active[low_count..].to_vec();
+
+        // Interleave the lower half so both warmup (~25%) and cooldown (~25%) span
+        // the full low-to-median ramp symmetrically.
+        let mut warmup: Vec<ScoredItem> = Vec::with_capacity(low_count.div_ceil(2));
+        let mut cooldown: Vec<ScoredItem> = Vec::with_capacity(low_count / 2);
+        for (idx, &item) in low.iter().enumerate() {
+            if idx % 2 == 0 {
+                warmup.push(item);
+            } else {
+                cooldown.push(item);
+            }
+        }
+        cooldown.reverse();
+
+        // Sort peak by BPM to minimize adjacent BPM jumps; match entry direction to
+        // the end of warmup for a smooth warmup -> peak handoff.
+        peak.sort_by(|a, b| {
+            a.eff_bpm
+                .total_cmp(&b.eff_bpm)
+                .then_with(|| a.composite.total_cmp(&b.composite))
+                .then_with(|| a.orig_idx.cmp(&b.orig_idx))
+        });
+
+        if let (Some(w_end), Some(p_first), Some(p_last)) =
+            (warmup.last(), peak.first(), peak.last())
+            && (w_end.eff_bpm - p_last.eff_bpm).abs() < (w_end.eff_bpm - p_first.eff_bpm).abs()
+        {
+            peak.reverse();
+        }
+
+        ordered_indices.extend(warmup.into_iter().map(|item| item.orig_idx));
+        ordered_indices.extend(peak.into_iter().map(|item| item.orig_idx));
+        ordered_indices.extend(cooldown.into_iter().map(|item| item.orig_idx));
+    }
+
+    ordered_indices.extend(tail);
+    ordered_indices
+        .into_iter()
+        .map(|idx| rows[idx].occ.clone())
+        .collect()
+}
+
+fn composite_energy_score(row: &OccurrenceRow) -> f64 {
+    let mut weighted = 0.0;
+    let mut total_w = 0.0;
+
+    if let Some(energy) = row.energy.filter(|v| v.is_finite()) {
+        weighted += 0.60 * energy.clamp(0.0, 1.0);
+        total_w += 0.60;
+    }
+    if let Some(bpm) = row.bpm.filter(|v| v.is_finite()) {
+        let norm_bpm = ((bpm - 60.0) / 120.0).clamp(0.0, 1.0);
+        weighted += 0.30 * norm_bpm;
+        total_w += 0.30;
+    }
+    if let Some(valence) = row.valence.filter(|v| v.is_finite()) {
+        weighted += 0.10 * valence.clamp(0.0, 1.0);
+        total_w += 0.10;
+    }
+
+    if total_w <= 0.0 {
+        0.5
+    } else {
+        (weighted / total_w).clamp(0.0, 1.0)
+    }
+}
+
+fn dedupe_key(
+    row: &OccurrenceRow,
+    isrc_by_uri: &BTreeMap<String, String>,
+    by: DedupeBy,
+) -> Option<String> {
+    match by {
+        DedupeBy::Uri => row
+            .uri
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        DedupeBy::Isrc => {
+            let uri = row.uri.as_deref()?.trim();
+            let raw_isrc = isrc_by_uri.get(uri)?;
+            let norm: String = raw_isrc
+                .chars()
+                .filter(char::is_ascii_alphanumeric)
+                .map(|c| c.to_ascii_uppercase())
+                .collect();
+            (!norm.is_empty()).then_some(norm)
+        }
+        DedupeBy::FuzzySignature => fuzzy_signature(&row.artist, &row.title),
+    }
+}
+
+fn select_dedupe_survivor(members: &[(usize, &OccurrenceRow)], keep: KeepOccurrence) -> usize {
+    match keep {
+        KeepOccurrence::First => members
+            .iter()
+            .enumerate()
+            .min_by(|(_, (a_idx, a_row)), (_, (b_idx, b_row))| {
+                a_row
+                    .pos
+                    .cmp(&b_row.pos)
+                    .then_with(|| a_idx.cmp(b_idx))
+                    .then_with(|| a_row.occ.cmp(&b_row.occ))
+            })
+            .map_or(0, |(idx, _)| idx),
+        KeepOccurrence::Last => members
+            .iter()
+            .enumerate()
+            .max_by(|(_, (a_idx, a_row)), (_, (b_idx, b_row))| {
+                a_row
+                    .pos
+                    .cmp(&b_row.pos)
+                    .then_with(|| a_idx.cmp(b_idx))
+                    .then_with(|| a_row.occ.cmp(&b_row.occ))
+            })
+            .map_or(0, |(idx, _)| idx),
+        KeepOccurrence::OldestAdded => members
+            .iter()
+            .enumerate()
+            .min_by(|(_, (a_idx, a_row)), (_, (b_idx, b_row))| {
+                let a_missing = a_row
+                    .added_at
+                    .as_deref()
+                    .is_none_or(|s| s.trim().is_empty());
+                let b_missing = b_row
+                    .added_at
+                    .as_deref()
+                    .is_none_or(|s| s.trim().is_empty());
+                a_missing
+                    .cmp(&b_missing)
+                    .then_with(|| {
+                        a_row
+                            .added_at
+                            .as_deref()
+                            .unwrap_or("")
+                            .cmp(b_row.added_at.as_deref().unwrap_or(""))
+                    })
+                    .then_with(|| a_row.pos.cmp(&b_row.pos))
+                    .then_with(|| a_idx.cmp(b_idx))
+                    .then_with(|| a_row.occ.cmp(&b_row.occ))
+            })
+            .map_or(0, |(idx, _)| idx),
+    }
+}
+
+fn fuzzy_signature(artist: &str, title: &str) -> Option<String> {
+    let norm_title = normalize_fuzzy_title(title);
+    if norm_title.is_empty() {
+        return None;
+    }
+    let norm_artist = normalize_alnum_words(artist).join(" ");
+    Some(format!("{norm_artist}\u{1f}{norm_title}"))
+}
+
+fn normalize_fuzzy_title(title: &str) -> String {
+    let lowered: String = title
+        .to_lowercase()
+        .chars()
+        .map(|ch| match ch {
+            '\u{2010}' | '\u{2011}' | '\u{2012}' | '\u{2013}' | '\u{2014}' | '\u{2212}' => '-',
+            other => other,
+        })
+        .collect();
+
+    // 1. Strip parenthetical or bracketed edition noise like `(2019 Remaster)` or `[Radio Edit]`.
+    let without_brackets = strip_edition_brackets(&lowered);
+
+    // 2. Strip dash-separated edition segments like `Song - 2019 Remaster` or `Song - Radio Edit`.
+    let segments: Vec<&str> = without_brackets.split(" - ").collect();
+    let mut kept_segments: Vec<&str> = Vec::with_capacity(segments.len());
+    for (idx, seg) in segments.into_iter().enumerate() {
+        if idx == 0 || !is_edition_noise(seg) {
+            kept_segments.push(seg);
+        }
+    }
+    let mut joined = kept_segments.join(" - ");
+
+    // Also handle asymmetric dash spacing at the tail such as `Song- radio edit` or `Song -radio edit`.
+    while let Some(dash_pos) = joined.rfind('-') {
+        let prefix = joined[..dash_pos].trim_end();
+        let suffix = joined[dash_pos + 1..].trim();
+        if !prefix.is_empty() && is_edition_noise(suffix) {
+            joined.truncate(prefix.len());
+        } else {
+            break;
+        }
+    }
+
+    // 3. Tokenize and strip residual standalone edition markers (`remastered`, trailing `radio edit`).
+    let raw_words = normalize_alnum_words(&joined);
+    if raw_words.is_empty() {
+        return String::new();
+    }
+
+    let mut words = strip_standalone_edition_words(&raw_words);
+    if words.is_empty() {
+        // Never wipe a track whose entire title was literally "Remastered".
+        words = raw_words;
+    }
+    words.join(" ")
+}
+
+fn strip_edition_brackets(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut idx = 0usize;
+    let bytes = input.as_bytes();
+
+    while idx < bytes.len() {
+        let b = bytes[idx];
+        if b == b'(' || b == b'[' {
+            let close = if b == b'(' { b')' } else { b']' };
+            if let Some(rel_end) = bytes[idx + 1..].iter().position(|&c| c == close) {
+                let inner = &input[idx + 1..idx + 1 + rel_end];
+                if is_edition_noise(inner) {
+                    out.push(' ');
+                } else {
+                    out.push_str(&input[idx..=idx + 1 + rel_end]);
+                }
+                idx += rel_end + 2;
+                continue;
+            }
+        }
+        if let Some(ch) = input[idx..].chars().next() {
+            out.push(ch);
+            idx += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn is_edition_noise(segment: &str) -> bool {
+    let words = normalize_alnum_words(segment);
+    if words.is_empty() {
+        return false;
+    }
+    let has_remaster = words
+        .iter()
+        .any(|w| matches!(w.as_str(), "remaster" | "remastered" | "remastering"));
+    let has_radio_edit = words
+        .windows(2)
+        .any(|pair| pair[0] == "radio" && pair[1] == "edit");
+    has_remaster || has_radio_edit
+}
+
+fn strip_standalone_edition_words(words: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::with_capacity(words.len());
+    let mut idx = 0usize;
+    while idx < words.len() {
+        let w = words[idx].as_str();
+        if matches!(w, "remastered" | "remaster") {
+            // If immediately preceded by a 4-digit remaster year and there is still title
+            // content before that year (e.g. `song 2019 remastered`), drop the year too.
+            if out.len() >= 2 && out.last().is_some_and(|prev| is_four_digit_year(prev)) {
+                out.pop();
+            }
+            // If immediately followed by a 4-digit remaster year (e.g. `song remastered 2019`),
+            // skip the trailing year as well.
+            if words
+                .get(idx + 1)
+                .is_some_and(|next| is_four_digit_year(next))
+            {
+                idx += 2;
+            } else {
+                idx += 1;
+            }
+            continue;
+        }
+        out.push(words[idx].clone());
+        idx += 1;
+    }
+
+    if out.len() >= 3 && out[out.len() - 2] == "radio" && out[out.len() - 1] == "edit" {
+        out.truncate(out.len() - 2);
+    }
+
+    out
+}
+
+fn is_four_digit_year(word: &str) -> bool {
+    word.len() == 4
+        && word.bytes().all(|b| b.is_ascii_digit())
+        && (1900..=2099).contains(&word.parse::<u16>().unwrap_or(0))
+}
+
+fn normalize_alnum_words(input: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut current = String::new();
+    for ch in input.to_lowercase().chars() {
+        if ch.is_alphanumeric() {
+            current.push(ch);
+        } else if ch == '\'' || ch == '\u{2019}' {
+            // Drop apostrophes inside contractions (`don't` -> `dont`).
+        } else if !current.is_empty() {
+            words.push(std::mem::take(&mut current));
+        }
+    }
+    if !current.is_empty() {
+        words.push(current);
+    }
+    words
+}
+
+fn compute_centroid_margin(centroids: &[(usize, Centroid)], row: &OccurrenceRow) -> f64 {
+    if centroids.is_empty() {
+        return 0.0;
+    }
+    let mut best = 0.0_f64;
+    let mut second = 0.0_f64;
+    for (_, cent) in centroids {
+        let sim = cent.similarity(row);
+        if sim > best {
+            second = best;
+            best = sim;
+        } else if sim > second {
+            second = sim;
+        }
+    }
+    round3((best - second).max(0.0))
+}
+
+fn build_cluster_card(
+    run_id: u64,
+    group: usize,
+    members: &[&OccurrenceRow],
+    centroid: &Centroid,
+    label_hint: String,
+) -> ClusterCard {
+    let cohesion = if members.is_empty() {
+        0.0
+    } else {
+        members.iter().map(|r| centroid.similarity(r)).sum::<f64>() / members.len() as f64
+    };
+    let top_tags = top_counts_ref(
+        members
+            .iter()
+            .flat_map(|r| r.tags.iter().map(String::as_str)),
+        3,
+    );
+    let top_artists = top_counts_ref(members.iter().map(|r| r.artist.as_str()), 3);
+    let mut bpms: Vec<f64> = members
+        .iter()
+        .filter_map(|r| r.bpm.filter(|b| b.is_finite()))
+        .collect();
+    bpms.sort_by(f64::total_cmp);
+    let median_bpm = (!bpms.is_empty()).then(|| bpms[bpms.len() / 2]);
+    let exemplars = members
+        .iter()
+        .take(3)
+        .map(|r| format!("{} — {}", r.artist, r.title))
+        .collect();
+
+    ClusterCard {
+        group,
+        handle: format!("c:{run_id}.{group}"),
+        count: members.len(),
+        cohesion: round3(cohesion),
+        label_hint,
+        top_tags,
+        top_artists,
+        median_bpm,
+        exemplars,
+    }
+}
+
 #[derive(Debug, Clone)]
 struct Centroid {
-    tags: HashSet<String>,
+    tag_weights: HashMap<String, f64>,
     bpm: Option<f64>,
     energy: Option<f64>,
     valence: Option<f64>,
@@ -445,12 +1173,40 @@ struct Centroid {
 
 impl Centroid {
     fn from_rows(rows: &[OccurrenceRow]) -> Self {
-        let top = top_counts(rows.iter().flat_map(|r| r.tags.iter().cloned()), 5);
-        let bpm = mean_opt(rows.iter().filter_map(|r| r.bpm));
-        let energy = mean_opt(rows.iter().filter_map(|r| r.energy));
-        let valence = mean_opt(rows.iter().filter_map(|r| r.valence));
+        let refs: Vec<&OccurrenceRow> = rows.iter().collect();
+        Self::from_row_refs(&refs)
+    }
+
+    fn from_row_refs(rows: &[&OccurrenceRow]) -> Self {
+        let denom = rows.len().max(1) as f64;
+        let mut counts: HashMap<&str, usize> = HashMap::new();
+        for row in rows {
+            let mut row_seen: HashSet<&str> = HashSet::new();
+            for tag in &row.tags {
+                if !tag.is_empty() && row_seen.insert(tag.as_str()) {
+                    *counts.entry(tag.as_str()).or_insert(0) += 1;
+                }
+            }
+        }
+        let mut pairs: Vec<(&str, usize)> = counts.into_iter().collect();
+        pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+        let tag_weights: HashMap<String, f64> = pairs
+            .into_iter()
+            .take(5)
+            .map(|(tag, count)| (tag.to_owned(), (count as f64 / denom).clamp(0.0, 1.0)))
+            .collect();
+
+        let bpm = mean_opt(rows.iter().filter_map(|r| r.bpm.filter(|v| v.is_finite())));
+        let energy = mean_opt(
+            rows.iter()
+                .filter_map(|r| r.energy.filter(|v| v.is_finite())),
+        );
+        let valence = mean_opt(
+            rows.iter()
+                .filter_map(|r| r.valence.filter(|v| v.is_finite())),
+        );
         Self {
-            tags: top.into_iter().collect(),
+            tag_weights,
             bpm,
             energy,
             valence,
@@ -461,23 +1217,27 @@ impl Centroid {
         let mut weighted = 0.0;
         let mut total_w = 0.0;
 
-        if !self.tags.is_empty() && !row.tags.is_empty() {
-            let hits = row.tags.iter().filter(|t| self.tags.contains(*t)).count();
-            let tag_sim = (hits as f64 / row.tags.len().max(1) as f64).clamp(0.0, 1.0);
+        if !self.tag_weights.is_empty() && !row.tags.is_empty() {
+            let hit_weight: f64 = row
+                .tags
+                .iter()
+                .filter_map(|t| self.tag_weights.get(t).copied())
+                .sum();
+            let tag_sim = (hit_weight / row.tags.len().max(1) as f64).clamp(0.0, 1.0);
             weighted += 0.55 * tag_sim;
             total_w += 0.55;
         }
-        if let (Some(cb), Some(rb)) = (self.bpm, row.bpm) {
+        if let (Some(cb), Some(rb)) = (self.bpm, row.bpm.filter(|v| v.is_finite())) {
             let bpm_sim = (1.0 - (cb - rb).abs() / 60.0).clamp(0.0, 1.0);
             weighted += 0.20 * bpm_sim;
             total_w += 0.20;
         }
-        if let (Some(ce), Some(re)) = (self.energy, row.energy) {
+        if let (Some(ce), Some(re)) = (self.energy, row.energy.filter(|v| v.is_finite())) {
             let e_sim = (1.0 - (ce - re).abs()).clamp(0.0, 1.0);
             weighted += 0.15 * e_sim;
             total_w += 0.15;
         }
-        if let (Some(cv), Some(rv)) = (self.valence, row.valence) {
+        if let (Some(cv), Some(rv)) = (self.valence, row.valence.filter(|v| v.is_finite())) {
             let v_sim = (1.0 - (cv - rv).abs()).clamp(0.0, 1.0);
             weighted += 0.10 * v_sim;
             total_w += 0.10;
@@ -497,41 +1257,56 @@ fn build_tag_or_acoustic_prototypes(
 ) -> Vec<(String, Centroid)> {
     let k =
         requested_k.unwrap_or_else(|| ((rows.len() as f64).sqrt().round() as usize).clamp(2, 8));
-    let dominant_tags = top_counts(rows.iter().flat_map(|r| r.tags.iter().cloned()), k * 2);
-    let mut chosen: Vec<(String, Centroid)> = Vec::new();
+    let dominant_tags = top_counts_ref(
+        rows.iter().flat_map(|r| r.tags.iter().map(String::as_str)),
+        k * 2,
+    );
+    let mut chosen: Vec<(String, Centroid, HashSet<usize>)> = Vec::new();
 
     for tag in dominant_tags {
         if chosen.len() >= k {
             break;
         }
-        let matching: Vec<OccurrenceRow> = rows
-            .iter()
-            .filter(|r| r.tags.contains(&tag))
-            .cloned()
-            .collect();
+        let mut matching: Vec<&OccurrenceRow> = Vec::new();
+        let mut row_ids: HashSet<usize> = HashSet::new();
+        for (idx, row) in rows.iter().enumerate() {
+            if row.tags.iter().any(|t| t == &tag) {
+                matching.push(row);
+                row_ids.insert(idx);
+            }
+        }
         if !matching.is_empty() {
-            let cent = Centroid::from_rows(&matching);
-            let redundant = chosen
-                .iter()
-                .any(|(_, existing)| existing.tags.intersection(&cent.tags).count() >= 2);
+            let redundant = chosen.iter().any(|(_, _, existing_ids)| {
+                let inter = existing_ids.intersection(&row_ids).count();
+                let union = existing_ids.len() + row_ids.len() - inter;
+                union > 0 && inter * 2 >= union
+            });
             if !redundant {
-                chosen.push((tag, cent));
+                let cent = Centroid::from_row_refs(&matching);
+                chosen.push((tag, cent, row_ids));
             }
         }
     }
     chosen
+        .into_iter()
+        .map(|(tag, cent, _)| (tag, cent))
+        .collect()
 }
 
-fn top_counts<I: Iterator<Item = String>>(iter: I, n: usize) -> Vec<String> {
-    let mut map: HashMap<String, usize> = HashMap::new();
+fn top_counts_ref<'a, I: Iterator<Item = &'a str>>(iter: I, n: usize) -> Vec<String> {
+    let mut map: HashMap<&'a str, usize> = HashMap::new();
     for item in iter {
         if !item.is_empty() {
             *map.entry(item).or_insert(0) += 1;
         }
     }
     let mut pairs: Vec<_> = map.into_iter().collect();
-    pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    pairs.into_iter().take(n).map(|(k, _)| k).collect()
+    pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    pairs
+        .into_iter()
+        .take(n)
+        .map(|(k, _)| k.to_owned())
+        .collect()
 }
 
 fn mean_opt<I: Iterator<Item = f64>>(iter: I) -> Option<f64> {

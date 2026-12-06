@@ -52,9 +52,9 @@ thiserror = "2.0"
 tokio = { version = "1.40", features = ["rt-multi-thread", "macros", "time", "net", "io-util", "sync"] }
 tru = { version = "0.3.0", default-features = false, features = ["lib", "serde"] }
 
-spoticli-core = { path = "crates/spoticli-core" }
-spoticli-store = { path = "crates/spoticli-store" }
-spoticli-api = { path = "crates/spoticli-api" }
-spoticli-search = { path = "crates/spoticli-search" }
-spoticli-graph = { path = "crates/spoticli-graph" }
-spoticli-tx = { path = "crates/spoticli-tx" }
+spoticli-core = { version = "0.1.0", path = "crates/spoticli-core" }
+spoticli-store = { version = "0.1.0", path = "crates/spoticli-store" }
+spoticli-api = { version = "0.1.0", path = "crates/spoticli-api" }
+spoticli-search = { version = "0.1.0", path = "crates/spoticli-search" }
+spoticli-graph = { version = "0.1.0", path = "crates/spoticli-graph" }
+spoticli-tx = { version = "0.1.0", path = "crates/spoticli-tx" }

@@ -1096,20 +1096,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "spoticli-api"
-version = "0.1.0"
-dependencies = [
- "base64 0.23.1",
- "reqwest",
- "serde",
- "serde_json",
- "sha2",
- "spoticli-core",
- "tokio",
-]
-
-[[package]]
-name = "spoticli-cli"
+name = "spoticli"
 version = "0.1.0"
 dependencies = [
  "clap",
@@ -1123,6 +1110,19 @@ dependencies = [
  "spoticli-store",
  "spoticli-tx",
  "strsim",
+ "tokio",
+]
+
+[[package]]
+name = "spoticli-api"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "spoticli-core",
  "tokio",
 ]
 

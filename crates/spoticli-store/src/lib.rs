@@ -95,6 +95,13 @@ impl Store {
         let conn = Connection::open(path).map_err(|err| {
             SpotiError::new(ErrorCode::EInternal, format!("sqlite open failed: {err}"))
         })?;
+        conn.busy_timeout(std::time::Duration::from_secs(10))
+            .map_err(|err| {
+                SpotiError::new(
+                    ErrorCode::EInternal,
+                    format!("sqlite busy_timeout failed: {err}"),
+                )
+            })?;
         let store = Self { conn };
         store.init_schema()?;
         Ok(store)
@@ -227,6 +234,11 @@ impl Store {
                     status TEXT NOT NULL,
                     payload_json TEXT NOT NULL,
                     updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS id_sequences (
+                    prefix TEXT PRIMARY KEY,
+                    last_val INTEGER NOT NULL
                 );
 
                 CREATE VIRTUAL TABLE IF NOT EXISTS tracks_fts USING fts5(
@@ -1358,6 +1370,74 @@ impl Store {
             .collect())
     }
 
+    pub fn allocate_id(&self, prefix: &str) -> Result<String> {
+        let next_val: i64 = self
+            .conn
+            .query_row(
+                "
+                INSERT INTO id_sequences (prefix, last_val)
+                VALUES (?1, 1)
+                ON CONFLICT(prefix) DO UPDATE SET last_val = id_sequences.last_val + 1
+                RETURNING last_val
+                ",
+                params![prefix],
+                |r| r.get(0),
+            )
+            .map_err(|err| {
+                SpotiError::new(ErrorCode::EInternal, format!("allocate id failed: {err}"))
+            })?;
+        Ok(format!("{prefix}_{next_val:04}"))
+    }
+
+    /// Atomically allocates the next monotonic `p_NNNN` ID, invokes `build(&plan_id)`, and
+    /// persists the compiled plan inside a single `BEGIN IMMEDIATE` transaction. If `build`
+    /// returns `Err(...)` (e.g. `E_WOULD_ORPHAN`), the transaction rolls back so no ID is burned.
+    pub fn compile_and_save_plan<T, F>(&mut self, created_at: &str, build: F) -> Result<T>
+    where
+        F: FnOnce(&str) -> Result<(String, String, String, T)>,
+    {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|err| {
+                SpotiError::new(ErrorCode::EInternal, format!("begin plan tx failed: {err}"))
+            })?;
+
+        let next_val: i64 = tx
+            .query_row(
+                "
+                INSERT INTO id_sequences (prefix, last_val)
+                VALUES ('p', 1)
+                ON CONFLICT(prefix) DO UPDATE SET last_val = id_sequences.last_val + 1
+                RETURNING last_val
+                ",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|err| {
+                SpotiError::new(
+                    ErrorCode::EInternal,
+                    format!("allocate plan id failed: {err}"),
+                )
+            })?;
+        let plan_id = format!("p_{next_val:04}");
+
+        let (digest, risk, payload_json, out) = build(&plan_id)?;
+        tx.execute(
+            "INSERT INTO plans (plan_id, digest, risk, payload_json, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![plan_id, digest, risk, payload_json, created_at],
+        )
+        .map_err(|err| SpotiError::new(ErrorCode::EInternal, format!("save plan failed: {err}")))?;
+
+        tx.commit().map_err(|err| {
+            SpotiError::new(
+                ErrorCode::EInternal,
+                format!("commit plan tx failed: {err}"),
+            )
+        })?;
+        Ok(out)
+    }
+
     pub fn save_plan(
         &self,
         plan_id: &str,
@@ -1368,7 +1448,7 @@ impl Store {
     ) -> Result<()> {
         self.conn
             .execute(
-                "INSERT OR REPLACE INTO plans (plan_id, digest, risk, payload_json, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+                "INSERT INTO plans (plan_id, digest, risk, payload_json, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
                 params![plan_id, digest, risk, payload_json, created_at],
             )
             .map_err(|err| SpotiError::new(ErrorCode::EInternal, format!("save plan failed: {err}")))?;
@@ -1405,6 +1485,94 @@ impl Store {
             .collect::<std::result::Result<Vec<_>, _>>()
             .map_err(|err| SpotiError::new(ErrorCode::EInternal, format!("row error: {err}")))?;
         Ok(rows)
+    }
+
+    pub fn save_run(
+        &self,
+        run_id: &str,
+        plan_id: &str,
+        status: &str,
+        payload_json: &str,
+        updated_at: &str,
+    ) -> Result<()> {
+        self.conn
+            .execute(
+                "INSERT OR REPLACE INTO runs (run_id, plan_id, status, payload_json, updated_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![run_id, plan_id, status, payload_json, updated_at],
+            )
+            .map_err(|err| SpotiError::new(ErrorCode::EInternal, format!("save run failed: {err}")))?;
+        Ok(())
+    }
+
+    pub fn load_run_json(&self, run_id: &str) -> Result<(String, String, String)> {
+        self.conn
+            .query_row(
+                "SELECT plan_id, status, payload_json FROM runs WHERE run_id = ?1",
+                params![run_id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|err| {
+                SpotiError::new(ErrorCode::EInternal, format!("load run failed: {err}"))
+            })?
+            .ok_or_else(|| {
+                SpotiError::new(ErrorCode::ENotFound, format!("run `{run_id}` not found"))
+                    .with_fix("spoticli run ls")
+            })
+    }
+
+    pub fn list_runs(&self) -> Result<Vec<(String, String, String, String)>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT run_id, plan_id, status, updated_at FROM runs ORDER BY updated_at DESC, run_id DESC")
+            .map_err(|err| {
+                SpotiError::new(ErrorCode::EInternal, format!("prepare failed: {err}"))
+            })?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .map_err(|err| SpotiError::new(ErrorCode::EInternal, format!("query failed: {err}")))?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|err| SpotiError::new(ErrorCode::EInternal, format!("row error: {err}")))?;
+        Ok(rows)
+    }
+
+    pub fn isrc_by_uri_map(&self) -> Result<BTreeMap<String, String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT uri, isrc FROM tracks WHERE isrc IS NOT NULL AND isrc != ''")
+            .map_err(|err| {
+                SpotiError::new(ErrorCode::EInternal, format!("prepare failed: {err}"))
+            })?;
+        let mut map = BTreeMap::new();
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .map_err(|err| SpotiError::new(ErrorCode::EInternal, format!("query failed: {err}")))?;
+        for pair in rows {
+            let (uri, isrc) = pair.map_err(|err| {
+                SpotiError::new(ErrorCode::EInternal, format!("row read failed: {err}"))
+            })?;
+            map.insert(uri, isrc);
+        }
+        Ok(map)
+    }
+
+    pub fn latest_liked_watermark(&self) -> Result<Option<(String, String)>> {
+        self.conn
+            .query_row(
+                "SELECT track_id, added_at FROM liked_tracks ORDER BY added_at DESC, track_id ASC LIMIT 1",
+                [],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
+            .optional()
+            .map_err(|err| {
+                SpotiError::new(ErrorCode::EInternal, format!("query watermark failed: {err}"))
+            })
     }
 
     pub fn track_playlist_counts(&self) -> Result<HashMap<String, usize>> {

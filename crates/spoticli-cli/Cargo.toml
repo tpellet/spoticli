@@ -1,11 +1,19 @@
 [package]
-name = "spoticli-cli"
+name = "spoticli"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "FrankenSuite-inspired agent-first Spotify CLI (spoticli)"
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme = "../../README.md"
+description = "Blazingly fast, FrankenSuite-inspired agent-first Rust CLI and SQLite+FTS5+TOON mirror for Spotify library surgery"
+
+[lib]
+name = "spoticli"
+path = "src/lib.rs"
 
 [[bin]]
 name = "spoticli"

@@ -5,6 +5,10 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme = "../../README.md"
 description = "2026 Spotify Web API PKCE client, asymmetric Dev Mode rate governor, and enrichment adapters"
 
 [lints]

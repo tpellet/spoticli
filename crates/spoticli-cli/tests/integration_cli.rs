@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use spoticli_cli::run_from_iter;
+use spoticli::run_from_iter;
 use spoticli_core::{AudioFeatures, Coverage, ItemKind, PlaylistRecord};
 use spoticli_store::{IngestItem, Store};
 
