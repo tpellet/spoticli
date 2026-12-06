@@ -855,7 +855,7 @@ fn history_import_filters_play_statistics_and_exports_valid_toon_archive() {
         archive.display()
     );
     let archive_text = fs::read_to_string(&archive).expect("read TOON archive");
-    assert!(!archive_text.trim().is_empty());
+    assert_ne!(archive_text.trim(), "");
     assert!(archive_text.contains("playlist"));
     assert!(archive_text.contains("items"));
     assert!(archive_text.ends_with('\n'));

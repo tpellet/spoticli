@@ -469,7 +469,7 @@ fn split_run_recovers_after_first_100_uri_chunk_drop_with_exact_230_items() {
     assert_eq!(server.create_calls, 1);
     assert_eq!(server.append_calls, 3); // 100 (pre-drop) + 100 + 30
     let target = &server.playlists[&created_id];
-    assert!(target.description.is_empty());
+    assert_eq!(target.description, "");
     assert_eq!(target.items.len(), 230);
     assert_eq!(target.items, expected_uris);
     let unique_items: HashSet<&String> = target.items.iter().collect();
@@ -490,7 +490,7 @@ fn split_run_recovers_after_create_drop_and_mid_append_drop_without_duplicates()
         .expect_err("attempt 1 must fail after create drop");
     assert_eq!(err1.code, ErrorCode::ENetwork);
     assert_eq!(run.status, RunStatus::Partial);
-    assert!(run.resolved_refs.is_empty());
+    assert_eq!(run.resolved_refs.len(), 0);
     assert!(matches!(
         run.step_states[0],
         StepState::Failed {
@@ -533,7 +533,7 @@ fn split_run_recovers_after_create_drop_and_mid_append_drop_without_duplicates()
     let created_id = &run.resolved_refs["new:g1"];
     let pl = &server.playlists[created_id];
     assert_eq!(server.playlists.len(), 1);
-    assert!(pl.description.is_empty());
+    assert_eq!(pl.description, "");
     assert_eq!(pl.items, expected_uris);
 
     // Idempotent no-op if called again on a completed run.

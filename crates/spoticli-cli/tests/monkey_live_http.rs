@@ -901,7 +901,7 @@ async fn live_sync_delta_restricted_retry_and_split_resume_are_wire_exact() {
         "resume must not create a duplicate playlist"
     );
     assert_eq!(created[0].uris, planned_uris);
-    assert!(created[0].description.is_empty());
+    assert_eq!(created[0].description, "");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

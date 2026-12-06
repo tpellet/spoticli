@@ -18,6 +18,5 @@ workspace = true
 blake3.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-strsim.workspace = true
 thiserror.workspace = true
 tru.workspace = true

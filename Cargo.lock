@@ -1133,7 +1133,6 @@ dependencies = [
  "blake3",
  "serde",
  "serde_json",
- "strsim",
  "thiserror",
  "tru",
 ]
@@ -1160,10 +1159,8 @@ dependencies = [
 name = "spoticli-store"
 version = "0.1.0"
 dependencies = [
- "blake3",
  "rusqlite",
  "serde",
- "serde_json",
  "spoticli-core",
  "strsim",
 ]
@@ -1177,7 +1174,6 @@ dependencies = [
  "spoticli-api",
  "spoticli-core",
  "spoticli-graph",
- "spoticli-store",
 ]
 
 [[package]]

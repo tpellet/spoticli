@@ -157,7 +157,7 @@ fn potpourri_5000_cluster_and_active_learning_overrides_preserve_conservation() 
 
     // Active-learning boundary extraction.
     let candidates = boundary_candidates(&run, &rows, 30);
-    assert!(!candidates.is_empty());
+    assert_ne!(candidates.len(), 0);
     assert!(candidates.len() <= 30);
     for cand in &candidates {
         let pos: usize = cand
@@ -868,7 +868,7 @@ fn sequence_energy_arc_orders_dj_curve_and_roundtrips_with_lis() {
 
 #[test]
 fn sequence_energy_arc_handles_small_missing_and_nan_inputs_cleanly() {
-    assert!(sequence_energy_arc(&[]).is_empty());
+    assert_eq!(sequence_energy_arc(&[]).len(), 0);
 
     let edge_rows = vec![
         make_row(
