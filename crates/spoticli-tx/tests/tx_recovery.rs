@@ -93,245 +93,282 @@ impl FakeSpotifyServer {
 }
 
 impl RemotePort for FakeSpotifyServer {
-    async fn list_owned_playlists(&mut self) -> Result<Vec<(String, String, String)>> {
-        Ok(self
+    fn list_owned_playlists(
+        &mut self,
+    ) -> impl std::future::Future<Output = Result<Vec<(String, String, String)>>> {
+        std::future::ready(Ok(self
             .playlists
             .values()
             .filter(|pl| pl.followed)
             .map(|pl| (pl.id.clone(), pl.name.clone(), pl.description.clone()))
-            .collect())
+            .collect()))
     }
 
-    async fn create_private_playlist(&mut self, name: &str, description: &str) -> Result<String> {
-        self.create_calls += 1;
-        self.next_playlist_seq += 1;
-        let id = format!("pl_new_{}", self.next_playlist_seq);
-        let snapshot_id = self.next_snapshot();
-        self.playlists.insert(
-            id.clone(),
-            FakePlaylist {
-                id: id.clone(),
-                name: name.to_owned(),
-                description: description.to_owned(),
-                snapshot_id,
-                items: Vec::new(),
-                followed: true,
-            },
-        );
-        if self.drop_after_create {
-            self.drop_after_create = false;
-            return Err(SpotiError::new(
-                ErrorCode::ENetwork,
-                "simulated connection drop after create_private_playlist mutated server state",
-            ));
-        }
-        Ok(id)
+    fn create_private_playlist(
+        &mut self,
+        name: &str,
+        description: &str,
+    ) -> impl std::future::Future<Output = Result<String>> {
+        let res = (|| {
+            self.create_calls += 1;
+            self.next_playlist_seq += 1;
+            let id = format!("pl_new_{}", self.next_playlist_seq);
+            let snapshot_id = self.next_snapshot();
+            self.playlists.insert(
+                id.clone(),
+                FakePlaylist {
+                    id: id.clone(),
+                    name: name.to_owned(),
+                    description: description.to_owned(),
+                    snapshot_id,
+                    items: Vec::new(),
+                    followed: true,
+                },
+            );
+            if self.drop_after_create {
+                self.drop_after_create = false;
+                return Err(SpotiError::new(
+                    ErrorCode::ENetwork,
+                    "simulated connection drop after create_private_playlist mutated server state",
+                ));
+            }
+            Ok(id)
+        })();
+        std::future::ready(res)
     }
 
-    async fn update_playlist_description(
+    fn update_playlist_description(
         &mut self,
         playlist_id: &str,
         description: &str,
-    ) -> Result<()> {
-        let pl = self.playlists.get_mut(playlist_id).ok_or_else(|| {
-            SpotiError::new(
-                ErrorCode::ENotFound,
-                format!("playlist `{playlist_id}` not found"),
-            )
-        })?;
-        description.clone_into(&mut pl.description);
-        if self.drop_after_update_description {
-            self.drop_after_update_description = false;
-            return Err(SpotiError::new(
-                ErrorCode::ENetwork,
-                "simulated connection drop after update_playlist_description",
-            ));
-        }
-        Ok(())
+    ) -> impl std::future::Future<Output = Result<()>> {
+        let res = (|| {
+            let pl = self.playlists.get_mut(playlist_id).ok_or_else(|| {
+                SpotiError::new(
+                    ErrorCode::ENotFound,
+                    format!("playlist `{playlist_id}` not found"),
+                )
+            })?;
+            description.clone_into(&mut pl.description);
+            if self.drop_after_update_description {
+                self.drop_after_update_description = false;
+                return Err(SpotiError::new(
+                    ErrorCode::ENetwork,
+                    "simulated connection drop after update_playlist_description",
+                ));
+            }
+            Ok(())
+        })();
+        std::future::ready(res)
     }
 
-    async fn fetch_playlist_state(
+    fn fetch_playlist_state(
         &mut self,
         playlist_id: &str,
-    ) -> Result<(Option<String>, Vec<String>)> {
-        let pl = self.playlists.get(playlist_id).ok_or_else(|| {
-            SpotiError::new(
-                ErrorCode::ENotFound,
-                format!("playlist `{playlist_id}` not found"),
-            )
-        })?;
-        Ok((Some(pl.snapshot_id.clone()), pl.items.clone()))
+    ) -> impl std::future::Future<Output = Result<(Option<String>, Vec<String>)>> {
+        let res = self
+            .playlists
+            .get(playlist_id)
+            .map(|pl| (Some(pl.snapshot_id.clone()), pl.items.clone()))
+            .ok_or_else(|| {
+                SpotiError::new(
+                    ErrorCode::ENotFound,
+                    format!("playlist `{playlist_id}` not found"),
+                )
+            });
+        std::future::ready(res)
     }
 
-    async fn append_uris(&mut self, playlist_id: &str, uris: &[String]) -> Result<Option<String>> {
-        if uris.len() > PLAYLIST_ITEMS_WRITE_LIMIT {
-            return Err(SpotiError::new(
-                ErrorCode::EBadArg,
-                format!(
-                    "append batch size {} exceeds PLAYLIST_ITEMS_WRITE_LIMIT ({PLAYLIST_ITEMS_WRITE_LIMIT})",
-                    uris.len()
-                ),
-            ));
-        }
-        self.append_calls += 1;
-        let next_snap = self.next_snapshot();
-        let pl = self.playlists.get_mut(playlist_id).ok_or_else(|| {
-            SpotiError::new(
-                ErrorCode::ENotFound,
-                format!("playlist `{playlist_id}` not found"),
-            )
-        })?;
-        if self.corrupt_next_append && !uris.is_empty() {
-            self.corrupt_next_append = false;
-            pl.items.extend_from_slice(&uris[..uris.len() - 1]);
-        } else {
-            pl.items.extend_from_slice(uris);
-        }
-        pl.snapshot_id.clone_from(&next_snap);
-
-        if self.drop_after_first_append_mutates {
-            self.drop_after_first_append_mutates = false;
-            return Err(SpotiError::new(
-                ErrorCode::ENetwork,
-                "simulated connection drop after first 100-URI chunk mutated server state",
-            ));
-        }
-        Ok(Some(next_snap))
-    }
-
-    async fn save_liked(&mut self, uris: &[String]) -> Result<()> {
-        if uris.len() > LIBRARY_URIS_BATCH_LIMIT {
-            return Err(SpotiError::new(
-                ErrorCode::EBadArg,
-                format!(
-                    "save_liked batch size {} exceeds LIBRARY_URIS_BATCH_LIMIT ({LIBRARY_URIS_BATCH_LIMIT})",
-                    uris.len()
-                ),
-            ));
-        }
-        for uri in uris {
-            if !self.liked.contains(uri) {
-                self.liked.push(uri.clone());
+    fn append_uris(
+        &mut self,
+        playlist_id: &str,
+        uris: &[String],
+    ) -> impl std::future::Future<Output = Result<Option<String>>> {
+        let res = (|| {
+            if uris.len() > PLAYLIST_ITEMS_WRITE_LIMIT {
+                return Err(SpotiError::new(
+                    ErrorCode::EBadArg,
+                    format!(
+                        "append batch size {} exceeds PLAYLIST_ITEMS_WRITE_LIMIT ({PLAYLIST_ITEMS_WRITE_LIMIT})",
+                        uris.len()
+                    ),
+                ));
             }
-        }
-        Ok(())
+            self.append_calls += 1;
+            let next_snap = self.next_snapshot();
+            let pl = self.playlists.get_mut(playlist_id).ok_or_else(|| {
+                SpotiError::new(
+                    ErrorCode::ENotFound,
+                    format!("playlist `{playlist_id}` not found"),
+                )
+            })?;
+            if self.corrupt_next_append && !uris.is_empty() {
+                self.corrupt_next_append = false;
+                pl.items.extend_from_slice(&uris[..uris.len() - 1]);
+            } else {
+                pl.items.extend_from_slice(uris);
+            }
+            pl.snapshot_id.clone_from(&next_snap);
+
+            if self.drop_after_first_append_mutates {
+                self.drop_after_first_append_mutates = false;
+                return Err(SpotiError::new(
+                    ErrorCode::ENetwork,
+                    "simulated connection drop after first 100-URI chunk mutated server state",
+                ));
+            }
+            Ok(Some(next_snap))
+        })();
+        std::future::ready(res)
     }
 
-    async fn delete_uris(
+    fn save_liked(&mut self, uris: &[String]) -> impl std::future::Future<Output = Result<()>> {
+        let res = (|| {
+            if uris.len() > LIBRARY_URIS_BATCH_LIMIT {
+                return Err(SpotiError::new(
+                    ErrorCode::EBadArg,
+                    format!(
+                        "save_liked batch size {} exceeds LIBRARY_URIS_BATCH_LIMIT ({LIBRARY_URIS_BATCH_LIMIT})",
+                        uris.len()
+                    ),
+                ));
+            }
+            for uri in uris {
+                if !self.liked.contains(uri) {
+                    self.liked.push(uri.clone());
+                }
+            }
+            Ok(())
+        })();
+        std::future::ready(res)
+    }
+
+    fn delete_uris(
         &mut self,
         playlist_id: &str,
         expected_snapshot: Option<&str>,
         uris: &[String],
-    ) -> Result<Option<String>> {
-        if uris.len() > PLAYLIST_ITEMS_WRITE_LIMIT {
-            return Err(SpotiError::new(
-                ErrorCode::EBadArg,
-                format!(
-                    "delete batch size {} exceeds PLAYLIST_ITEMS_WRITE_LIMIT ({PLAYLIST_ITEMS_WRITE_LIMIT})",
-                    uris.len()
-                ),
-            ));
-        }
-        {
-            let pl = self.playlists.get(playlist_id).ok_or_else(|| {
-                SpotiError::new(
-                    ErrorCode::ENotFound,
-                    format!("playlist `{playlist_id}` not found"),
-                )
-            })?;
-            if let Some(exp) = expected_snapshot
-                && pl.snapshot_id != exp
-            {
+    ) -> impl std::future::Future<Output = Result<Option<String>>> {
+        let res = (|| {
+            if uris.len() > PLAYLIST_ITEMS_WRITE_LIMIT {
                 return Err(SpotiError::new(
-                    ErrorCode::ESnapshotConflict,
+                    ErrorCode::EBadArg,
                     format!(
-                        "server snapshot mismatch on `{playlist_id}`: expected `{exp}`, live `{}`",
-                        pl.snapshot_id
+                        "delete batch size {} exceeds PLAYLIST_ITEMS_WRITE_LIMIT ({PLAYLIST_ITEMS_WRITE_LIMIT})",
+                        uris.len()
                     ),
                 ));
             }
-        }
-        let next_snap = self.next_snapshot();
-        let to_delete: HashSet<&str> = uris.iter().map(String::as_str).collect();
-        let pl = self.playlists.get_mut(playlist_id).expect("checked above");
-        // Matches Spotify's real DELETE /playlists/{id}/items: removes ALL occurrences of each URI.
-        pl.items.retain(|u| !to_delete.contains(u.as_str()));
-        pl.snapshot_id.clone_from(&next_snap);
-        Ok(Some(next_snap))
+            {
+                let pl = self.playlists.get(playlist_id).ok_or_else(|| {
+                    SpotiError::new(
+                        ErrorCode::ENotFound,
+                        format!("playlist `{playlist_id}` not found"),
+                    )
+                })?;
+                if let Some(exp) = expected_snapshot
+                    && pl.snapshot_id != exp
+                {
+                    return Err(SpotiError::new(
+                        ErrorCode::ESnapshotConflict,
+                        format!(
+                            "server snapshot mismatch on `{playlist_id}`: expected `{exp}`, live `{}`",
+                            pl.snapshot_id
+                        ),
+                    ));
+                }
+            }
+            let next_snap = self.next_snapshot();
+            let to_delete: HashSet<&str> = uris.iter().map(String::as_str).collect();
+            let pl = self.playlists.get_mut(playlist_id).expect("checked above");
+            pl.items.retain(|u| !to_delete.contains(u.as_str()));
+            pl.snapshot_id.clone_from(&next_snap);
+            Ok(Some(next_snap))
+        })();
+        std::future::ready(res)
     }
 
-    async fn insert_uri_at(
+    fn insert_uri_at(
         &mut self,
         playlist_id: &str,
         pos: usize,
         uri: &str,
-    ) -> Result<Option<String>> {
-        let next_snap = self.next_snapshot();
-        let pl = self.playlists.get_mut(playlist_id).ok_or_else(|| {
-            SpotiError::new(
-                ErrorCode::ENotFound,
-                format!("playlist `{playlist_id}` not found"),
-            )
-        })?;
-        let idx = pos.min(pl.items.len());
-        pl.items.insert(idx, uri.to_owned());
-        pl.snapshot_id.clone_from(&next_snap);
-        if self.drop_after_first_reinsert {
-            self.drop_after_first_reinsert = false;
-            return Err(SpotiError::new(
-                ErrorCode::ENetwork,
-                "simulated connection drop after first survived-duplicate reinsert",
-            ));
-        }
-        Ok(Some(next_snap))
-    }
-
-    async fn range_move(
-        &mut self,
-        playlist_id: &str,
-        expected_snapshot: Option<&str>,
-        mv: &RangeMove,
-    ) -> Result<Option<String>> {
-        {
-            let pl = self.playlists.get(playlist_id).ok_or_else(|| {
+    ) -> impl std::future::Future<Output = Result<Option<String>>> {
+        let res = (|| {
+            let next_snap = self.next_snapshot();
+            let pl = self.playlists.get_mut(playlist_id).ok_or_else(|| {
                 SpotiError::new(
                     ErrorCode::ENotFound,
                     format!("playlist `{playlist_id}` not found"),
                 )
             })?;
-            if let Some(exp) = expected_snapshot
-                && pl.snapshot_id != exp
-            {
+            let idx = pos.min(pl.items.len());
+            pl.items.insert(idx, uri.to_owned());
+            pl.snapshot_id.clone_from(&next_snap);
+            if self.drop_after_first_reinsert {
+                self.drop_after_first_reinsert = false;
                 return Err(SpotiError::new(
-                    ErrorCode::ESnapshotConflict,
-                    format!(
-                        "server snapshot mismatch on `{playlist_id}`: expected `{exp}`, live `{}`",
-                        pl.snapshot_id
-                    ),
+                    ErrorCode::ENetwork,
+                    "simulated connection drop after first survived-duplicate reinsert",
                 ));
             }
-        }
-        let next_snap = self.next_snapshot();
-        let pl = self.playlists.get_mut(playlist_id).expect("checked above");
-        apply_range_move(
-            &mut pl.items,
-            mv.range_start,
-            mv.insert_before,
-            mv.range_length,
-        );
-        pl.snapshot_id.clone_from(&next_snap);
-        Ok(Some(next_snap))
+            Ok(Some(next_snap))
+        })();
+        std::future::ready(res)
     }
 
-    async fn unfollow_uri(&mut self, uri: &str) -> Result<()> {
-        self.unfollow_calls.push(uri.to_owned());
-        if let Some(pid) = uri.strip_prefix("spotify:playlist:") {
-            let pl = self.playlists.get_mut(pid).ok_or_else(|| {
-                SpotiError::new(ErrorCode::ENotFound, format!("playlist `{pid}` not found"))
-            })?;
-            pl.followed = false;
-        }
-        Ok(())
+    fn range_move(
+        &mut self,
+        playlist_id: &str,
+        expected_snapshot: Option<&str>,
+        mv: &RangeMove,
+    ) -> impl std::future::Future<Output = Result<Option<String>>> {
+        let res = (|| {
+            {
+                let pl = self.playlists.get(playlist_id).ok_or_else(|| {
+                    SpotiError::new(
+                        ErrorCode::ENotFound,
+                        format!("playlist `{playlist_id}` not found"),
+                    )
+                })?;
+                if let Some(exp) = expected_snapshot
+                    && pl.snapshot_id != exp
+                {
+                    return Err(SpotiError::new(
+                        ErrorCode::ESnapshotConflict,
+                        format!(
+                            "server snapshot mismatch on `{playlist_id}`: expected `{exp}`, live `{}`",
+                            pl.snapshot_id
+                        ),
+                    ));
+                }
+            }
+            let next_snap = self.next_snapshot();
+            let pl = self.playlists.get_mut(playlist_id).expect("checked above");
+            apply_range_move(
+                &mut pl.items,
+                mv.range_start,
+                mv.insert_before,
+                mv.range_length,
+            );
+            pl.snapshot_id.clone_from(&next_snap);
+            Ok(Some(next_snap))
+        })();
+        std::future::ready(res)
+    }
+
+    fn unfollow_uri(&mut self, uri: &str) -> impl std::future::Future<Output = Result<()>> {
+        let res = (|| {
+            self.unfollow_calls.push(uri.to_owned());
+            if let Some(pid) = uri.strip_prefix("spotify:playlist:") {
+                let pl = self.playlists.get_mut(pid).ok_or_else(|| {
+                    SpotiError::new(ErrorCode::ENotFound, format!("playlist `{pid}` not found"))
+                })?;
+                pl.followed = false;
+            }
+            Ok(())
+        })();
+        std::future::ready(res)
     }
 }
 
