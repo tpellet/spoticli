@@ -1,0 +1,20 @@
+[package]
+name = "spoticli-api"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "2026 Spotify Web API PKCE client, asymmetric Dev Mode rate governor, and enrichment adapters"
+
+[lints]
+workspace = true
+
+[dependencies]
+base64.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+spoticli-core.workspace = true
+tokio.workspace = true

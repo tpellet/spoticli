@@ -1,0 +1,16 @@
+[package]
+name = "spoticli-graph"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Dead-playlist containment DAG, potpourri entropy scoring, seeded kNN clustering, and LIS range-moves"
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+spoticli-core.workspace = true
+spoticli-store.workspace = true

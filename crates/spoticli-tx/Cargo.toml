@@ -1,0 +1,19 @@
+[package]
+name = "spoticli-tx"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Conservation-checked Plan compiler, occurrence-safe duplicate removals, run ledger, and compensating Undo"
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+spoticli-api.workspace = true
+spoticli-core.workspace = true
+spoticli-graph.workspace = true
+spoticli-store.workspace = true

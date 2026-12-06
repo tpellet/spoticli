@@ -1,0 +1,29 @@
+[package]
+name = "spoticli-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "FrankenSuite-inspired agent-first Spotify CLI (spoticli)"
+
+[[bin]]
+name = "spoticli"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+clap.workspace = true
+directories.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+spoticli-api.workspace = true
+spoticli-core.workspace = true
+spoticli-graph.workspace = true
+spoticli-search.workspace = true
+spoticli-store.workspace = true
+spoticli-tx.workspace = true
+strsim.workspace = true
+tokio.workspace = true

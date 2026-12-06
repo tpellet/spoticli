@@ -1,0 +1,16 @@
+[package]
+name = "spoticli-search"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Two-tier BM25 + pure-Rust vector Reciprocal Rank Fusion search and token-budgeted packs"
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+spoticli-core.workspace = true
+spoticli-store.workspace = true

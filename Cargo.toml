@@ -1,0 +1,60 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/spoticli-core",
+    "crates/spoticli-store",
+    "crates/spoticli-api",
+    "crates/spoticli-search",
+    "crates/spoticli-graph",
+    "crates/spoticli-tx",
+    "crates/spoticli-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+license = "MIT"
+repository = "https://github.com/tpellet/spoticli"
+homepage = "https://github.com/tpellet/spoticli"
+keywords = ["spotify", "cli", "agent", "toon", "playlists"]
+categories = ["command-line-utilities", "multimedia::audio"]
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+cast_precision_loss = "allow"
+cast_possible_truncation = "allow"
+cast_sign_loss = "allow"
+cast_possible_wrap = "allow"
+too_many_lines = "allow"
+struct_excessive_bools = "allow"
+
+[workspace.dependencies]
+base64 = "0.23"
+blake3 = "1.5"
+clap = { version = "4.5", features = ["derive", "env"] }
+directories = "6.0"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+strsim = "0.11"
+thiserror = "2.0"
+tokio = { version = "1.40", features = ["rt-multi-thread", "macros", "time", "net", "io-util", "sync"] }
+tru = { version = "0.3.0", default-features = false, features = ["lib", "serde"] }
+
+spoticli-core = { path = "crates/spoticli-core" }
+spoticli-store = { path = "crates/spoticli-store" }
+spoticli-api = { path = "crates/spoticli-api" }
+spoticli-search = { path = "crates/spoticli-search" }
+spoticli-graph = { path = "crates/spoticli-graph" }
+spoticli-tx = { path = "crates/spoticli-tx" }
