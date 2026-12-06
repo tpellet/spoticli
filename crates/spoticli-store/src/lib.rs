@@ -355,12 +355,40 @@ impl Store {
                     SpotiError::new(ErrorCode::EInternal, format!("upsert track failed: {err}"))
                 })?;
 
-                tx.execute("DELETE FROM tracks_fts WHERE track_id = ?1", params![tid])
-                    .ok();
-                tx.execute(
-                    "INSERT INTO tracks_fts (track_id, title, artist, album, tags) VALUES (?1, ?2, ?3, ?4, '')",
-                    params![tid, item.title, item.artist, item.album],
+                let track_rowid: i64 = tx
+                    .prepare_cached("SELECT rowid FROM tracks WHERE id = ?1")
+                    .map_err(|err| {
+                        SpotiError::new(
+                            ErrorCode::EInternal,
+                            format!("prepare track rowid failed: {err}"),
+                        )
+                    })?
+                    .query_row(params![tid], |r| r.get(0))
+                    .map_err(|err| {
+                        SpotiError::new(
+                            ErrorCode::EInternal,
+                            format!("query track rowid failed: {err}"),
+                        )
+                    })?;
+
+                if let Ok(mut del_stmt) =
+                    tx.prepare_cached("DELETE FROM tracks_fts WHERE rowid = ?1")
+                {
+                    let _ = del_stmt.execute(params![track_rowid]);
+                }
+                tx.prepare_cached(
+                    "INSERT INTO tracks_fts (rowid, track_id, title, artist, album, tags) VALUES (?1, ?2, ?3, ?4, ?5, '')",
                 )
+                .map_err(|err| {
+                    SpotiError::new(ErrorCode::EInternal, format!("prepare fts failed: {err}"))
+                })?
+                .execute(params![
+                    track_rowid,
+                    tid,
+                    item.title,
+                    item.artist,
+                    item.album
+                ])
                 .map_err(|err| {
                     SpotiError::new(ErrorCode::EInternal, format!("fts index failed: {err}"))
                 })?;
@@ -517,23 +545,28 @@ impl Store {
     }
 
     pub fn add_tags(&self, track_id: &str, tags: &[&str]) -> Result<()> {
-        for tag in tags {
-            self.conn
-                .execute(
+        {
+            let mut stmt = self
+                .conn
+                .prepare_cached(
                     "INSERT OR REPLACE INTO track_tags (track_id, tag, weight) VALUES (?1, ?2, 1.0)",
-                    params![track_id, tag.to_ascii_lowercase()],
                 )
                 .map_err(|err| {
-                    SpotiError::new(ErrorCode::EInternal, format!("insert tag failed: {err}"))
+                    SpotiError::new(ErrorCode::EInternal, format!("prepare tag failed: {err}"))
                 })?;
+            for tag in tags {
+                stmt.execute(params![track_id, tag.to_ascii_lowercase()])
+                    .map_err(|err| {
+                        SpotiError::new(ErrorCode::EInternal, format!("insert tag failed: {err}"))
+                    })?;
+            }
         }
         let joined = tags.join(" ");
-        self.conn
-            .execute(
-                "UPDATE tracks_fts SET tags = ?2 WHERE track_id = ?1",
-                params![track_id, joined],
-            )
-            .ok();
+        if let Ok(mut fts_stmt) = self.conn.prepare_cached(
+            "UPDATE tracks_fts SET tags = ?2 WHERE rowid = (SELECT rowid FROM tracks WHERE id = ?1)",
+        ) {
+            let _ = fts_stmt.execute(params![track_id, joined]);
+        }
         Ok(())
     }
 
