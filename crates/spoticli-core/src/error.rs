@@ -14,6 +14,7 @@ pub enum ErrorCode {
     ERateLimited,
     EQuota,
     EStale,
+    ENotEnriched,
     ESnapshotConflict,
     EExpectMismatch,
     EWouldOrphan,
@@ -39,6 +40,7 @@ impl ErrorCode {
             Self::ERateLimited => "E_RATE_LIMITED",
             Self::EQuota => "E_QUOTA",
             Self::EStale => "E_STALE",
+            Self::ENotEnriched => "E_NOT_ENRICHED",
             Self::ESnapshotConflict => "E_SNAPSHOT_CONFLICT",
             Self::EExpectMismatch => "E_EXPECT_MISMATCH",
             Self::EWouldOrphan => "E_WOULD_ORPHAN",
@@ -59,7 +61,9 @@ impl ErrorCode {
             Self::EAmbiguous => 4,
             Self::EAuth | Self::EScope | Self::EPremiumRequired => 5,
             Self::ERateLimited | Self::EQuota | Self::ENetwork => 6,
-            Self::EStale | Self::ESnapshotConflict | Self::EExpectMismatch => 7,
+            Self::EStale | Self::ENotEnriched | Self::ESnapshotConflict | Self::EExpectMismatch => {
+                7
+            }
             Self::EWouldOrphan | Self::ELocalUnrepresentable | Self::ERestrictedSource => 8,
             Self::EOutcomeUnknown | Self::ERunPartial | Self::EVerifyFailed => 9,
             Self::EInternal => 1,

@@ -21,8 +21,9 @@ Standard SaaS chat connectors cap playlist reads at 20–50 items, omit bulk wri
    - **Orphan Guard (`E_WOULD_ORPHAN`)**: Refuses to remove or unfollow the last copy of a track across your playlists and Liked Songs unless `--orphans liked` (salvage) or `--orphans allow` is explicit.
    - **LIS Minimal Range-Move Reordering**: Sorting compiles to minimal Longest Increasing Subsequence `PUT /playlists/{id}/items` range moves so original `added_at` timestamps and `spotify:local:` items survive untouched.
    - **Audition Before Retirement**: Splitting a potpourri playlist creates and verifies private target playlists while leaving the original untouched (`source_removals = 0`) until you listen and approve retirement.
-6. **Two-Tier Hybrid Search & Post-2024 Enrichment**: Fuses SQLite FTS5 BM25 lexical search with pure-Rust 256-dim n-gram/tag vector projections via Reciprocal Rank Fusion (`--mode lexical|hybrid|semantic`), paired with ReccoBeats audio-feature batching (40 Spotify Track IDs/call), Last.fm/MusicBrainz micro-tags, and Spotify Extended Streaming History imports.
-7. **Self-Describing Robot Mode**: `< 3 ms` zero-IO quickstart card on bare `spoticli`, `robot-docs`, `capabilities`, `introspect`, `doctor`, and forgiving CLI typo/alias normalization (`W_NORMALIZED`).
+6. **Two-Tier Hybrid Search & Post-2024 Enrichment**: Fuses SQLite FTS5 BM25 lexical search with pure-Rust 256-dim n-gram/tag vector projections via Reciprocal Rank Fusion (`--mode lexical|hybrid|semantic`). `spoticli enrich` adds tempo, energy and valence from ReccoBeats (40 Spotify track IDs per call) and tags each track with its artists' Spotify genres; `spoticli history import` adds play and skip counts from Spotify Extended Streaming History. Enrichment saves after every batch, so an interrupted run resumes where it stopped.
+7. **Rate limits handled in the client**: every request to Spotify and ReccoBeats goes through one throttle. A `429` holds all requests for its `Retry-After`, doubles the spacing between requests (250 ms up to 5 s), and the spacing shrinks again as calls succeed. Reads and idempotent writes also retry `5xx` answers and dropped connections with backoff; adds, deletes, reorders and creates are never resent blindly, because the plan ledger verifies and resumes them. `sync`, `enrich` and `plan apply` wait up to 5 minutes per pause and say so on the terminal; a longer wait stops with `E_RATE_LIMITED` and the command to resume.
+8. **Self-Describing Robot Mode**: `< 3 ms` zero-IO quickstart card on bare `spoticli`, `robot-docs`, `capabilities`, `introspect`, `doctor`, and forgiving CLI typo/alias normalization (`W_NORMALIZED`).
 
 ---
 
@@ -77,12 +78,14 @@ spoticli
 
 ```text
 spoticli 0.1.0 — FrankenSuite-inspired Spotify mirror, hybrid search & safe library editor
+Setup:     spoticli auth login --client-id <id> | spoticli sync | spoticli enrich
 Start:     spoticli triage | spoticli ls [--tree] | spoticli show <pl> | spoticli items <pl>
 Search:    spoticli find "<query>" [--mode hybrid] | spoticli pack "<query>" --max-tokens 2000
 Select:    spoticli select <src> --where "<expr>" [--take N] [--limit N] [--save-as s:name]
 Audit:     spoticli audit [dead|potpourri]
 Recluster: spoticli cluster <src> [--k N] [--seeds p:a,p:b] | spoticli split <src> [--seeds ...]
 Mutate:    spoticli rm <occ...> --from <pl> | spoticli sort <pl> --by bpm|year|title|added
+Cleanup:   spoticli unfollow <pl...> [--orphans forbid|liked|allow]
 Plans:     spoticli plan ls | spoticli plan show <id> | spoticli plan apply <id> --expect <digest>
 Auth/Diag: spoticli auth status | spoticli doctor | spoticli capabilities | spoticli introspect
 Docs:      spoticli robot-docs [guide|commands|query|selectors|cluster|tx|errors|api-2026|recipes]
@@ -92,6 +95,10 @@ Formats:   auto-TOON when piped; --robot-format toon|json|jsonl|compact|human
 ### Typical Agentic Library Reorganization Loop
 
 ```bash
+# 0. Mirror the library (read-only), then add audio features and genre tags
+spoticli sync
+spoticli enrich
+
 # 1. Check mirror readiness and library counts
 spoticli triage
 
@@ -113,16 +120,23 @@ spoticli split p:37i9 --seeds p:jazz,p:club --prefix "[Split]"
 
 # 7. Verify and execute with exact BLAKE3 plan digest
 spoticli plan apply p_0001 --expect b3_...
+
+# 8. Unfollow dead playlists; tracks found nowhere else go to Liked Songs first
+spoticli unfollow p:old1 p:old2 --orphans liked
+spoticli plan apply p_0002 --expect b3_...
+spoticli run undo r_0002   # compiles a plan that follows them again
 ```
 
 ### Spotify Developer App Setup (2026 OAuth Rules)
 
 1. Open the [Spotify Developer Dashboard](https://developer.spotify.com/dashboard) (requires an active Spotify Premium subscription for Development Mode).
-2. Create an app and register **`http://127.0.0.1:8888/callback`** as the Redirect URI (`http://localhost` is rejected by Spotify with `INVALID_CLIENT`).
-3. Generate a PKCE S256 authorization URL or inspect auth status:
+2. Create an app, select the Web API, and register **`http://127.0.0.1:8888/callback`** as the Redirect URI (`http://localhost` is rejected by Spotify with `INVALID_CLIENT`).
+3. Log in with the app's Client ID. `spoticli` uses PKCE, so it needs no client secret:
    ```bash
-   spoticli auth pkce-url --client-id "$SPOTIFY_CLIENT_ID"
+   spoticli auth login --client-id <your app's client id>
    ```
+   It prints the authorize URL, opens it in the browser, and waits on `127.0.0.1:8888` for Spotify's redirect. Over SSH, or with the browser on another machine, open the URL anywhere, approve, and paste the `http://127.0.0.1:8888/callback?code=…` URL the browser lands on into the terminal.
+4. `spoticli auth status` and `spoticli doctor` report the login without printing tokens. The tokens live in `auth.json` in the platform data directory (mode `0600`), and `spoticli` refreshes the access token before it expires. `SPOTIFY_ACCESS_TOKEN` overrides the stored login for one command.
 
 ---
 

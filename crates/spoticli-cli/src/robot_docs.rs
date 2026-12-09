@@ -3,12 +3,14 @@ use spoticli_core::{ErrorCode, Result, SpotiError};
 
 pub const QUICKSTART_CARD: &str = "\
 spoticli 0.1.0 — FrankenSuite-inspired Spotify mirror, hybrid search & safe library editor
+Setup:     spoticli auth login --client-id <id> | spoticli sync | spoticli enrich
 Start:     spoticli triage | spoticli ls [--tree] | spoticli show <pl> | spoticli items <pl>
 Search:    spoticli find \"<query>\" [--mode hybrid] | spoticli pack \"<query>\" --max-tokens 2000
 Select:    spoticli select <src> --where \"<expr>\" [--take N] [--limit N] [--save-as s:name]
 Audit:     spoticli audit [dead|potpourri]
 Recluster: spoticli cluster <src> [--k N] [--seeds p:a,p:b] | spoticli split <src> [--seeds ...]
 Mutate:    spoticli rm <occ...> --from <pl> | spoticli sort <pl> --by bpm|year|title|added
+Cleanup:   spoticli unfollow <pl...> [--orphans forbid|liked|allow]
 Plans:     spoticli plan ls | spoticli plan show <id> | spoticli plan apply <id> --expect <digest>
 Auth/Diag: spoticli auth status | spoticli doctor | spoticli capabilities | spoticli introspect
 Docs:      spoticli robot-docs [guide|commands|query|selectors|cluster|tx|errors|api-2026|recipes]
@@ -45,6 +47,7 @@ pub fn render_topic(topic: &str) -> Result<RobotDocPayload> {
                 DocSection {
                     heading: "progressive_disclosure_ladder".to_owned(),
                     lines: vec![
+                        "0. `spoticli auth login`, `spoticli sync`, `spoticli enrich`: log in once, mirror the library (read-only), add audio features and genre tags.".to_owned(),
                         "1. `spoticli triage` (~180 tokens): mirror health, counts, unfinished runs.".to_owned(),
                         "2. `spoticli audit dead` / `spoticli audit potpourri`: ranked cleanup and high-entropy breakup targets.".to_owned(),
                         "3. `spoticli show p:<prefix>` (~250 tokens): statistical profile, decades, top tags/artists, unique_at_risk — 0 raw rows.".to_owned(),
@@ -60,6 +63,9 @@ pub fn render_topic(topic: &str) -> Result<RobotDocPayload> {
             sections: vec![DocSection {
                 heading: "command_map".to_owned(),
                 lines: vec![
+                    "auth {login|status} — OAuth PKCE login (no client secret); tokens refresh automatically".to_owned(),
+                    "sync [--full] — read-only snapshot_id delta mirror of playlists and Liked Songs".to_owned(),
+                    "enrich [--skip-features] [--skip-genres] — ReccoBeats audio features + Spotify artist genres as tags; resumable".to_owned(),
                     "triage (alias: status) — mirror health, counts, enrichment coverage".to_owned(),
                     "ls [--tree] [--where] — list playlists or virtual folder hierarchy".to_owned(),
                     "show <ref> — 250-token playlist statistical profile".to_owned(),
@@ -72,6 +78,7 @@ pub fn render_topic(topic: &str) -> Result<RobotDocPayload> {
                     "split <src> [--k N] [--seeds ...] — compile additive Audition-Before-Retirement split plan".to_owned(),
                     "rm <occ...> --from <pl> [--orphans forbid|liked|allow] — compile duplicate-safe occurrence removal plan".to_owned(),
                     "sort <pl> --by bpm|year|title|added — compile Longest Increasing Subsequence (LIS) range-move plan".to_owned(),
+                    "unfollow <pl...> [--orphans forbid|liked|allow] — compile a plan that unfollows playlists; orphans are computed across the whole set; `run undo` re-follows".to_owned(),
                     "plan {ls|show|check|apply} — inspect, verify, and execute plans".to_owned(),
                     "doctor | capabilities | introspect | robot-docs — self-describing automation surface".to_owned(),
                 ],
@@ -115,6 +122,15 @@ pub fn render_topic(topic: &str) -> Result<RobotDocPayload> {
                         "3. `spoticli cluster p:37i9 --seeds p:jazz,p:club` -> review ~60-token Cluster Cards + boundary occurrences.".to_owned(),
                         "4. `spoticli split p:37i9 --seeds p:jazz,p:club --prefix \"[Split]\"` -> emits conservation-verified Plan `p_...` (`source_removals = 0`).".to_owned(),
                         "5. `spoticli plan apply <plan_id> --expect <digest>` -> creates private target playlists while keeping `p:37i9` intact for audition.".to_owned(),
+                        "`cluster` and `split` need `spoticli enrich` first; on a source with no audio features or tags they fail with `E_NOT_ENRICHED`.".to_owned(),
+                    ],
+                },
+                DocSection {
+                    heading: "dead_playlist_cleanup".to_owned(),
+                    lines: vec![
+                        "1. `spoticli audit dead` -> ranked candidates with `unique_at_risk` and a suggested command.".to_owned(),
+                        "2. `spoticli unfollow p:a p:b p:c --orphans liked` -> one plan: save tracks found nowhere else to Liked Songs, then unfollow every playlist.".to_owned(),
+                        "3. `spoticli plan apply <plan_id> --expect <digest>`; `spoticli run undo <run_id>` re-follows the playlists.".to_owned(),
                     ],
                 },
                 DocSection {
@@ -138,7 +154,7 @@ pub fn render_topic(topic: &str) -> Result<RobotDocPayload> {
                     "4 = E_AMBIGUOUS (includes disambiguating table)".to_owned(),
                     "5 = E_AUTH | E_SCOPE | E_PREMIUM_REQUIRED".to_owned(),
                     "6 = E_RATE_LIMITED | E_QUOTA | E_NETWORK (retryable)".to_owned(),
-                    "7 = E_STALE | E_SNAPSHOT_CONFLICT | E_EXPECT_MISMATCH".to_owned(),
+                    "7 = E_STALE | E_NOT_ENRICHED | E_SNAPSHOT_CONFLICT | E_EXPECT_MISMATCH".to_owned(),
                     "8 = E_WOULD_ORPHAN | E_LOCAL_UNREPRESENTABLE | E_RESTRICTED_SOURCE".to_owned(),
                     "9 = E_OUTCOME_UNKNOWN | E_RUN_PARTIAL | E_VERIFY_FAILED (resumable)".to_owned(),
                 ],
@@ -155,7 +171,10 @@ pub fn render_topic(topic: &str) -> Result<RobotDocPayload> {
                     "Playlist items read (`GET /playlists/{id}/items`): max 50/page, owned or collaborative playlists only (`403` -> `coverage=restricted`).".to_owned(),
                     "Playlist items write (`POST/PUT/DELETE /playlists/{id}/items`): max 100/request; `DELETE` is URI-wide.".to_owned(),
                     "Unified library (`PUT/DELETE/GET /me/library`): max 40 URIs/request; quota pooled at developer-account level.".to_owned(),
-                    "Audio features: native `/audio-features` removed in Dev Mode; `spoticli` enriches via ReccoBeats (40 Spotify IDs/call), Last.fm/MusicBrainz tags, and Extended Streaming History JSON.".to_owned(),
+                    "Audio features: native `/audio-features` removed in Dev Mode; `spoticli enrich` fetches them from ReccoBeats (40 Spotify IDs/call, no key).".to_owned(),
+                    "Genre tags: batch `GET /artists` removed in Dev Mode; `spoticli enrich` calls `GET /artists/{id}` once per artist and tags each track with its artists' genres.".to_owned(),
+                    "Play counts: `spoticli history import` reads Extended Streaming History JSON.".to_owned(),
+                    "Follow/unfollow playlists: `PUT/DELETE /me/library?uris=spotify:playlist:<id>` (`/playlists/{id}/followers` removed).".to_owned(),
                 ],
             }],
         }),

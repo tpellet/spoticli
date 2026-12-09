@@ -1344,10 +1344,7 @@ fn suggest_cleanup_action(pl: &PlaylistRecord, flags: &[String], unique_at_risk:
         return format!("spoticli unfollow {}", pl.short_ref);
     }
     if unique_at_risk > 0 {
-        return format!(
-            "spoticli unfollow {} --salvage-orphans new:\"[Archive] Salvage\"",
-            pl.short_ref
-        );
+        return format!("spoticli unfollow {} --orphans liked", pl.short_ref);
     }
     if flags
         .iter()

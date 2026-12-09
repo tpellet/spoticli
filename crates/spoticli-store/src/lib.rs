@@ -73,6 +73,7 @@ pub struct TriageSummary {
     pub tracks_total: usize,
     pub liked_total: usize,
     pub enriched_tracks: usize,
+    pub tagged_tracks: usize,
     pub sets_saved: usize,
     pub plans_saved: usize,
     pub unfinished_runs: usize,
@@ -179,6 +180,27 @@ impl Store {
                     weight REAL NOT NULL DEFAULT 1.0,
                     PRIMARY KEY (track_id, tag)
                 );
+
+                CREATE TABLE IF NOT EXISTS feature_lookups (
+                    track_id TEXT PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE,
+                    found INTEGER NOT NULL,
+                    looked_up_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS artists (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL DEFAULT '',
+                    genres TEXT NOT NULL DEFAULT '',
+                    fetched_at TEXT
+                );
+
+                CREATE TABLE IF NOT EXISTS track_artists (
+                    track_id TEXT NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
+                    artist_id TEXT NOT NULL REFERENCES artists(id) ON DELETE CASCADE,
+                    pos INTEGER NOT NULL,
+                    PRIMARY KEY (track_id, artist_id)
+                );
+                CREATE INDEX IF NOT EXISTS idx_track_artists_artist ON track_artists(artist_id);
 
                 CREATE TABLE IF NOT EXISTS occurrences (
                     view_id INTEGER NOT NULL REFERENCES views(view_id) ON DELETE CASCADE,
@@ -570,6 +592,197 @@ impl Store {
         Ok(())
     }
 
+    /// Replaces the credited artist IDs of each mirrored track (call after ingesting the tracks).
+    pub fn record_track_artists(&mut self, links: &[(String, Vec<String>)]) -> Result<()> {
+        let db_err = |err: rusqlite::Error| {
+            SpotiError::new(ErrorCode::EInternal, format!("track_artists: {err}"))
+        };
+        let tx = self.conn.transaction().map_err(db_err)?;
+        {
+            let mut clear = tx
+                .prepare_cached("DELETE FROM track_artists WHERE track_id = ?1")
+                .map_err(db_err)?;
+            let mut artist = tx
+                .prepare_cached("INSERT OR IGNORE INTO artists (id) VALUES (?1)")
+                .map_err(db_err)?;
+            let mut link = tx
+                .prepare_cached(
+                    "INSERT OR REPLACE INTO track_artists (track_id, artist_id, pos) VALUES (?1, ?2, ?3)",
+                )
+                .map_err(db_err)?;
+            for (track_id, artist_ids) in links {
+                clear.execute(params![track_id]).map_err(db_err)?;
+                for (pos, artist_id) in artist_ids.iter().enumerate() {
+                    artist.execute(params![artist_id]).map_err(db_err)?;
+                    link.execute(params![track_id, artist_id, pos as i64])
+                        .map_err(db_err)?;
+                }
+            }
+        }
+        tx.commit().map_err(db_err)
+    }
+
+    /// Removes playlists the user no longer follows from the mirror (their views stay for audit,
+    /// but they no longer count as holding tracks). Returns the number removed.
+    pub fn forget_playlists(&mut self, playlist_ids: &[String]) -> Result<usize> {
+        let db_err = |err: rusqlite::Error| {
+            SpotiError::new(ErrorCode::EInternal, format!("forget playlists: {err}"))
+        };
+        let tx = self.conn.transaction().map_err(db_err)?;
+        let mut removed = 0usize;
+        {
+            let mut stmt = tx
+                .prepare_cached("DELETE FROM playlists WHERE id = ?1")
+                .map_err(db_err)?;
+            for id in playlist_ids {
+                removed += stmt.execute(params![id]).map_err(db_err)?;
+            }
+        }
+        tx.commit().map_err(db_err)?;
+        Ok(removed)
+    }
+
+    /// Track IDs that have neither audio features nor a recorded feature lookup.
+    pub fn pending_feature_lookups(&self) -> Result<Vec<String>> {
+        self.string_column(
+            "SELECT t.id FROM tracks t
+             WHERE NOT EXISTS (SELECT 1 FROM audio_features af WHERE af.track_id = t.id)
+               AND NOT EXISTS (SELECT 1 FROM feature_lookups fl WHERE fl.track_id = t.id)
+             ORDER BY t.id",
+        )
+    }
+
+    /// Artist IDs credited on mirrored tracks whose genres were never fetched.
+    pub fn pending_artist_lookups(&self) -> Result<Vec<String>> {
+        self.string_column("SELECT id FROM artists WHERE fetched_at IS NULL ORDER BY id")
+    }
+
+    /// Stores one audio-feature batch and marks every requested track as looked up, so tracks
+    /// that `ReccoBeats` does not know are not requested again.
+    pub fn record_feature_batch(
+        &mut self,
+        requested: &[String],
+        found: &[(String, AudioFeatures)],
+        looked_up_at: &str,
+    ) -> Result<()> {
+        let db_err = |err: rusqlite::Error| {
+            SpotiError::new(ErrorCode::EInternal, format!("feature batch: {err}"))
+        };
+        let found_ids: HashSet<&str> = found.iter().map(|(id, _)| id.as_str()).collect();
+        let tx = self.conn.transaction().map_err(db_err)?;
+        {
+            let mut feat = tx
+                .prepare_cached(
+                    "INSERT INTO audio_features (
+                        track_id, tempo, energy, valence, danceability, acousticness, instrumentalness
+                    )
+                    SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7 WHERE EXISTS (SELECT 1 FROM tracks WHERE id = ?1)
+                    ON CONFLICT(track_id) DO UPDATE SET
+                        tempo = excluded.tempo,
+                        energy = excluded.energy,
+                        valence = excluded.valence,
+                        danceability = excluded.danceability,
+                        acousticness = excluded.acousticness,
+                        instrumentalness = excluded.instrumentalness",
+                )
+                .map_err(db_err)?;
+            for (track_id, f) in found {
+                feat.execute(params![
+                    track_id,
+                    f.tempo,
+                    f.energy,
+                    f.valence,
+                    f.danceability,
+                    f.acousticness,
+                    f.instrumentalness,
+                ])
+                .map_err(db_err)?;
+            }
+            let mut lookup = tx
+                .prepare_cached(
+                    "INSERT OR REPLACE INTO feature_lookups (track_id, found, looked_up_at) VALUES (?1, ?2, ?3)",
+                )
+                .map_err(db_err)?;
+            for track_id in requested {
+                lookup
+                    .execute(params![
+                        track_id,
+                        i64::from(found_ids.contains(track_id.as_str())),
+                        looked_up_at
+                    ])
+                    .map_err(db_err)?;
+            }
+        }
+        tx.commit().map_err(db_err)
+    }
+
+    /// Stores one artist's genres, then re-tags every mirrored track credited to that artist
+    /// with the union of the genres of all its fetched artists. Returns the re-tagged track count.
+    pub fn record_artist_genres(
+        &mut self,
+        artist_id: &str,
+        name: &str,
+        genres: &[String],
+        fetched_at: &str,
+    ) -> Result<usize> {
+        let db_err = |err: rusqlite::Error| {
+            SpotiError::new(ErrorCode::EInternal, format!("artist genres: {err}"))
+        };
+        self.conn
+            .execute(
+                "INSERT INTO artists (id, name, genres, fetched_at) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(id) DO UPDATE SET
+                    name = excluded.name, genres = excluded.genres, fetched_at = excluded.fetched_at",
+                params![artist_id, name, genres.join("\n"), fetched_at],
+            )
+            .map_err(db_err)?;
+        let track_ids = {
+            let mut stmt = self
+                .conn
+                .prepare_cached("SELECT track_id FROM track_artists WHERE artist_id = ?1")
+                .map_err(db_err)?;
+            stmt.query_map(params![artist_id], |row| row.get::<_, String>(0))
+                .map_err(db_err)?
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(db_err)?
+        };
+        for track_id in &track_ids {
+            let joined_genres = {
+                let mut stmt = self
+                    .conn
+                    .prepare_cached(
+                        "SELECT a.genres FROM track_artists ta JOIN artists a ON a.id = ta.artist_id
+                         WHERE ta.track_id = ?1 AND a.fetched_at IS NOT NULL",
+                    )
+                    .map_err(db_err)?;
+                stmt.query_map(params![track_id], |row| row.get::<_, String>(0))
+                    .map_err(db_err)?
+                    .collect::<std::result::Result<Vec<_>, _>>()
+                    .map_err(db_err)?
+            };
+            let mut tags: Vec<&str> = joined_genres
+                .iter()
+                .flat_map(|g| g.split('\n'))
+                .filter(|g| !g.is_empty())
+                .collect();
+            tags.sort_unstable();
+            tags.dedup();
+            if !tags.is_empty() {
+                self.add_tags(track_id, &tags)?;
+            }
+        }
+        Ok(track_ids.len())
+    }
+
+    fn string_column(&self, sql: &str) -> Result<Vec<String>> {
+        let db_err = |err: rusqlite::Error| SpotiError::new(ErrorCode::EInternal, format!("{err}"));
+        let mut stmt = self.conn.prepare(sql).map_err(db_err)?;
+        stmt.query_map([], |row| row.get::<_, String>(0))
+            .map_err(db_err)?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(db_err)
+    }
+
     pub fn set_track_history(
         &self,
         track_id: &str,
@@ -599,6 +812,7 @@ impl Store {
         let tracks_total = self.scalar_usize("SELECT COUNT(*) FROM tracks")?;
         let liked_total = self.scalar_usize("SELECT COUNT(*) FROM liked_tracks")?;
         let enriched_tracks = self.scalar_usize("SELECT COUNT(*) FROM audio_features")?;
+        let tagged_tracks = self.scalar_usize("SELECT COUNT(DISTINCT track_id) FROM track_tags")?;
         let sets_saved = self.scalar_usize("SELECT COUNT(*) FROM sets")?;
         let plans_saved = self.scalar_usize("SELECT COUNT(*) FROM plans")?;
         let unfinished_runs =
@@ -611,6 +825,7 @@ impl Store {
             tracks_total,
             liked_total,
             enriched_tracks,
+            tagged_tracks,
             sets_saved,
             plans_saved,
             unfinished_runs,

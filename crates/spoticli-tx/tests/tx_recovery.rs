@@ -370,6 +370,19 @@ impl RemotePort for FakeSpotifyServer {
         })();
         std::future::ready(res)
     }
+
+    fn follow_uri(&mut self, uri: &str) -> impl std::future::Future<Output = Result<()>> {
+        let res = (|| {
+            if let Some(pid) = uri.strip_prefix("spotify:playlist:") {
+                let pl = self.playlists.get_mut(pid).ok_or_else(|| {
+                    SpotiError::new(ErrorCode::ENotFound, format!("playlist `{pid}` not found"))
+                })?;
+                pl.followed = true;
+            }
+            Ok(())
+        })();
+        std::future::ready(res)
+    }
 }
 
 fn make_track_occ(pos: usize, track_id: &str, liked: bool, playlist_count: usize) -> OccurrenceRow {

@@ -4,7 +4,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use serde_json::{Value, json};
-use spoticli_api::{RemotePlaylistItemsOutcome, SpotifyClient, parse_streaming_history_json};
+use spoticli_api::{
+    ReccoBeatsClient, RemotePlaylistItemsOutcome, SpotifyClient, parse_streaming_history_json,
+};
 use spoticli_core::{ErrorCode, ItemKind};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -389,6 +391,118 @@ async fn retry_after_429_enforces_max_sleep_threshold_and_retry_cap() {
     assert_eq!(err.code, ErrorCode::ERateLimited);
     assert_eq!(err.retry_after_s, Some(0));
     assert_eq!(cap_recorded.lock().expect("lock").len(), 3);
+}
+
+#[tokio::test]
+async fn server_errors_are_retried_for_reads_but_never_for_adds() {
+    let (read_url, read_recorded) = spawn_mock_server(|idx, _req| {
+        if idx == 0 {
+            MockResponse::json(503, "Service Unavailable", &json!({"error": "busy"}))
+        } else {
+            MockResponse::ok_json(&json!({"next": null, "items": []}))
+        }
+    })
+    .await;
+    let client = SpotifyClient::with_base_url(&read_url, "test-token").expect("build client");
+    let playlists = client
+        .list_user_playlists()
+        .await
+        .expect("a read must survive one 503");
+    assert!(playlists.is_empty());
+    assert_eq!(read_recorded.lock().expect("lock").len(), 2);
+
+    let (add_url, add_recorded) = spawn_mock_server(|_idx, _req| {
+        MockResponse::json(
+            500,
+            "Internal Server Error",
+            &json!({"error": "maybe applied"}),
+        )
+    })
+    .await;
+    let client = SpotifyClient::with_base_url(&add_url, "test-token").expect("build client");
+    let err = client
+        .add_playlist_items("pl_edit", &["spotify:track:a".to_owned()], None)
+        .await
+        .expect_err("an add answered with 500 may have been applied, so it must not be resent");
+    assert_eq!(err.code, ErrorCode::ENetwork);
+    assert_eq!(add_recorded.lock().expect("lock").len(), 1);
+}
+
+#[tokio::test]
+async fn a_rate_limit_spaces_out_every_later_request() {
+    let (calm_url, _) =
+        spawn_mock_server(|_idx, _req| MockResponse::ok_json(&json!({"next": null, "items": []})))
+            .await;
+    let calm = SpotifyClient::with_base_url(&calm_url, "test-token").expect("build client");
+    let started = Instant::now();
+    for _ in 0..4 {
+        calm.list_user_playlists().await.expect("list playlists");
+    }
+    let calm_elapsed = started.elapsed();
+
+    let (limited_url, limited_recorded) = spawn_mock_server(|idx, _req| {
+        if idx == 0 {
+            MockResponse::json(429, "Too Many Requests", &json!({"error": "rate_limited"}))
+                .with_header("Retry-After", "0")
+        } else {
+            MockResponse::ok_json(&json!({"next": null, "items": []}))
+        }
+    })
+    .await;
+    let limited = SpotifyClient::with_base_url(&limited_url, "test-token").expect("build client");
+    limited
+        .list_user_playlists()
+        .await
+        .expect("retried after the 429");
+    let started = Instant::now();
+    for _ in 0..3 {
+        limited.list_user_playlists().await.expect("list playlists");
+    }
+    let limited_elapsed = started.elapsed();
+
+    assert!(
+        calm_elapsed.as_millis() < 200,
+        "without a 429 the client must not pace: {calm_elapsed:?}"
+    );
+    assert!(
+        limited_elapsed.as_millis() >= 600,
+        "after a 429 requests must start ~250 ms apart: {limited_elapsed:?}"
+    );
+    assert_eq!(limited_recorded.lock().expect("lock").len(), 5);
+}
+
+#[tokio::test]
+async fn reccobeats_waits_out_a_rate_limit_instead_of_failing() {
+    let (base_url, recorded) = spawn_mock_server(|idx, _req| {
+        if idx == 0 {
+            MockResponse::json(429, "Too Many Requests", &json!({"error": "slow down"}))
+                .with_header("Retry-After", "1")
+        } else {
+            MockResponse::ok_json(&json!({"content": [{
+                "id": "0b6c5b1e-recco",
+                "href": "https://open.spotify.com/track/trk_a",
+                "tempo": 121.0,
+                "energy": 0.8,
+                "valence": 0.4
+            }]}))
+        }
+    })
+    .await;
+    let client = ReccoBeatsClient::new(&base_url).expect("build client");
+    let started = Instant::now();
+    let found = client
+        .fetch_audio_features_batch(&["trk_a".to_owned(), "trk_unknown".to_owned()])
+        .await
+        .expect("a 429 must be waited out");
+
+    assert!(
+        started.elapsed().as_millis() >= 900,
+        "expected the 1 s Retry-After wait"
+    );
+    assert_eq!(found.len(), 1, "unknown tracks are omitted, not errors");
+    assert_eq!(found[0].0, "trk_a");
+    assert!(found[0].1.tempo.is_some_and(|t| (t - 121.0).abs() < 1e-9));
+    assert_eq!(recorded.lock().expect("lock").len(), 2);
 }
 
 #[tokio::test]

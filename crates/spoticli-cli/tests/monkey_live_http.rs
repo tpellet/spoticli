@@ -4,7 +4,8 @@ use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -131,6 +132,10 @@ struct MockState {
     retry_once_offset: Option<usize>,
     append_500_once: bool,
     drop_create_once: bool,
+    /// Artist ID -> genres served by `GET /artists/{id}`; other IDs answer 404.
+    artist_genres: BTreeMap<String, Vec<String>>,
+    /// Track ID -> (tempo, energy, valence) served by the `ReccoBeats` route.
+    features: BTreeMap<String, (f64, f64, f64)>,
     requests: Vec<HttpRequest>,
 }
 
@@ -146,8 +151,17 @@ impl MockState {
             retry_once_offset: None,
             append_500_once: false,
             drop_create_once: false,
+            artist_genres: BTreeMap::new(),
+            features: BTreeMap::new(),
             requests: Vec::new(),
         }
+    }
+
+    fn count_requests(&self, method: &str, path_prefix: &str) -> usize {
+        self.requests
+            .iter()
+            .filter(|r| r.method == method && r.target.starts_with(path_prefix))
+            .count()
     }
 
     fn bump_snapshot(&mut self) -> String {
@@ -283,8 +297,25 @@ fn handle_request(shared: &Arc<Mutex<MockState>>, request: &HttpRequest) -> Mock
         }))),
         ("POST", "/me/playlists") => create_playlist(&mut state, request),
         ("PUT" | "DELETE", "/me/library") => {
-            update_followed_state(&mut state, query);
+            update_followed_state(&mut state, request.method == "PUT", query);
             MockReply::Response(MockResponse::ok(&json!({})))
+        }
+        ("GET", "/me") => MockReply::Response(MockResponse::ok(&json!({
+            "id": "me",
+            "display_name": "Monkey Listener"
+        }))),
+        ("POST", "/accounts/api/token") => token_endpoint(&request.body),
+        ("GET", "/recco/audio-features") => recco_features(&state, query),
+        ("GET", path) if path.starts_with("/artists/") => {
+            let artist_id = path.trim_start_matches("/artists/");
+            match state.artist_genres.get(artist_id) {
+                Some(genres) => MockReply::Response(MockResponse::ok(&json!({
+                    "id": artist_id,
+                    "name": format!("Name of {artist_id}"),
+                    "genres": genres
+                }))),
+                None => not_found("artist not found"),
+            }
         }
         ("GET", path) if path.starts_with("/playlists/") && path.ends_with("/items") => {
             fetch_playlist_items(&mut state, path, query)
@@ -497,7 +528,57 @@ fn move_playlist_items(state: &mut MockState, path: &str, request: &HttpRequest)
     })))
 }
 
-fn update_followed_state(state: &mut MockState, query: &str) {
+/// Accounts token endpoint: `good_code` logs in, refresh token `RT_one_91b2` rotates to
+/// `RT_two_c4`; anything else is `invalid_grant`.
+fn token_endpoint(form: &str) -> MockReply {
+    let grant = query_value_string(form, "grant_type").unwrap_or_default();
+    let payload = match grant {
+        "authorization_code" if query_value_string(form, "code") == Some("good_code") => json!({
+            "access_token": "AT_login_7f3c",
+            "token_type": "Bearer",
+            "expires_in": 3600,
+            "refresh_token": "RT_one_91b2",
+            "scope": "playlist-read-private user-library-read"
+        }),
+        "refresh_token" if query_value_string(form, "refresh_token") == Some("RT_one_91b2") => {
+            json!({
+                "access_token": "AT_fresh_55",
+                "token_type": "Bearer",
+                "expires_in": 3600,
+                "refresh_token": "RT_two_c4",
+                "scope": "playlist-read-private user-library-read"
+            })
+        }
+        _ => {
+            return MockReply::Response(MockResponse::json(
+                400,
+                "Bad Request",
+                &json!({"error": "invalid_grant"}),
+            ));
+        }
+    };
+    MockReply::Response(MockResponse::ok(&payload))
+}
+
+fn recco_features(state: &MockState, query: &str) -> MockReply {
+    let ids = query_value_string(query, "ids").unwrap_or_default();
+    let content: Vec<Value> = ids
+        .split(',')
+        .filter_map(|id| {
+            let (tempo, energy, valence) = state.features.get(id)?;
+            Some(json!({
+                "id": format!("recco-{id}"),
+                "href": format!("https://open.spotify.com/track/{id}"),
+                "tempo": tempo,
+                "energy": energy,
+                "valence": valence
+            }))
+        })
+        .collect();
+    MockReply::Response(MockResponse::ok(&json!({ "content": content })))
+}
+
+fn update_followed_state(state: &mut MockState, follow: bool, query: &str) {
     let Some(encoded) = query_value_string(query, "uris") else {
         return;
     };
@@ -509,7 +590,7 @@ fn update_followed_state(state: &mut MockState, query: &str) {
             continue;
         };
         if let Some(playlist) = state.playlists.get_mut(id) {
-            playlist.followed = false;
+            playlist.followed = follow;
         }
     }
 }
@@ -575,6 +656,10 @@ fn entry_uri(entry: &Value) -> Option<String> {
 }
 
 fn track_entry(id: &str, index: usize) -> Value {
+    track_entry_by(id, index, &format!("artist_{index}"))
+}
+
+fn track_entry_by(id: &str, index: usize, artist_id: &str) -> Value {
     let uri = format!("spotify:track:{id}");
     json!({
         "added_at": format!("2026-01-{:02}T12:00:00Z", index % 28 + 1),
@@ -586,7 +671,7 @@ fn track_entry(id: &str, index: usize) -> Value {
             "name": format!("Track {id}"),
             "is_local": false,
             "is_playable": true,
-            "artists": [{"name": format!("Artist {index}")}],
+            "artists": [{"id": artist_id, "name": format!("Artist {index}")}],
             "album": {"name": "Monkey Album", "release_date": "2024-06-15"},
             "external_ids": {"isrc": format!("USMONKEY{index:06}")}
         }
@@ -669,21 +754,61 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    let output = Command::new(env!("CARGO_BIN_EXE_spoticli"))
-        .arg("--db")
-        .arg(db)
-        .arg("--json")
+    let output = cli_command(db, base_url, &db.with_extension("auth.json"))
         .args(args)
-        .env("SPOTIFY_API_BASE_URL", base_url)
         .env("SPOTIFY_ACCESS_TOKEN", "test_tok")
         .env("SPOTIFY_USER_ID", "me")
         .output()
         .expect("spawn compiled spoticli binary");
+    cli_result(&output)
+}
+
+/// The binary pointed at the mock: Spotify API under `/v1`, accounts under `/v1/accounts`,
+/// `ReccoBeats` under `/v1/recco`, and a per-test auth file (never the real one).
+fn cli_command(db: &Path, base_url: &str, auth_file: &Path) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_spoticli"));
+    cmd.arg("--db")
+        .arg(db)
+        .arg("--json")
+        .env("SPOTIFY_API_BASE_URL", base_url)
+        .env("SPOTIFY_ACCOUNTS_BASE_URL", format!("{base_url}/accounts"))
+        .env("RECCOBEATS_BASE_URL", format!("{base_url}/recco"))
+        .env("SPOTICLI_AUTH_FILE", auth_file)
+        .env_remove("SPOTIFY_ACCESS_TOKEN")
+        .env_remove("SPOTIFY_USER_ID")
+        .env_remove("SPOTIFY_CLIENT_ID");
+    cmd
+}
+
+fn cli_result(output: &std::process::Output) -> CliResult {
     CliResult {
         stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
         stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
         code: output.status.code().unwrap_or(-1),
     }
+}
+
+/// Runs the binary with only the stored auth file as credentials.
+fn run_cli_with_auth<I, S>(db: &Path, base_url: &str, auth_file: &Path, args: I) -> CliResult
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    let output = cli_command(db, base_url, auth_file)
+        .args(args)
+        .output()
+        .expect("spawn compiled spoticli binary");
+    cli_result(&output)
+}
+
+/// The `{"error": ...}` object printed on stderr (the last top-level JSON value, after any
+/// prompts).
+fn error_of(result: &CliResult) -> Value {
+    let text = result.stderr.trim();
+    let start = text.rfind("\n{").map_or(0, |idx| idx + 1);
+    serde_json::from_str::<Value>(&text[start..])
+        .unwrap_or_else(|err| panic!("expected a JSON error on stderr ({err}):\n{text}"))["error"]
+        .clone()
 }
 
 fn assert_success(result: &CliResult) {
@@ -1011,4 +1136,482 @@ async fn live_arc_sort_apply_and_http_compensating_undo_restore_exact_order() {
         })
         .count();
     assert_eq!(put_count, move_count * 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn enrich_fills_features_and_genres_once_and_cluster_splits_on_them() {
+    let mut entries: Vec<Value> = (0..12)
+        .map(|i| {
+            let artist = if i < 6 { "calm_artist" } else { "loud_artist" };
+            track_entry_by(&format!("mix_{i:02}"), i, artist)
+        })
+        .collect();
+    entries.push(track_entry_by("mix_ghost", 12, "ghost_artist"));
+    let mut state = MockState::with_playlists(vec![MockPlaylist::fixed(
+        "mix_live_001",
+        "Mix Live",
+        "",
+        "me",
+        "mix_snap_1",
+        entries,
+        false,
+    )]);
+    state.artist_genres.insert(
+        "calm_artist".to_owned(),
+        vec!["ambient".to_owned(), "drone".to_owned()],
+    );
+    state
+        .artist_genres
+        .insert("loud_artist".to_owned(), vec!["techno".to_owned()]);
+    for i in 0..12_u32 {
+        let features = if i < 6 {
+            (70.0 + f64::from(i), 0.15, 0.2)
+        } else {
+            (140.0 + f64::from(i), 0.9, 0.8)
+        };
+        state.features.insert(format!("mix_{i:02}"), features);
+    }
+    let server = spawn_mock_server(state).await;
+    let db = unique_test_db("enrich_cluster");
+
+    assert_success(&run_cli(&db, &server.base_url, ["sync"]));
+
+    let early = run_cli(&db, &server.base_url, ["cluster", "Mix Live", "--k", "2"]);
+    assert_eq!(
+        early.code, 7,
+        "cluster before enrich must exit 7: {}",
+        early.stderr
+    );
+    assert_eq!(error_of(&early)["code"], "E_NOT_ENRICHED");
+
+    let enrich = run_cli(&db, &server.base_url, ["enrich"]);
+    assert_success(&enrich);
+    let data = parse_stdout(&enrich)["data"].clone();
+    assert_eq!(data["features_looked_up"], 13);
+    assert_eq!(
+        data["features_found"], 12,
+        "ReccoBeats does not know mix_ghost"
+    );
+    assert_eq!(data["artists_fetched"], 3, "the 404 artist is recorded too");
+    assert_eq!(data["tracks_with_audio_features"], 12);
+    assert_eq!(data["tracks_with_tags"], 12, "ghost_artist has no genres");
+    assert_eq!(data["remaining_feature_lookups"], 0);
+    assert_eq!(data["remaining_artist_lookups"], 0);
+
+    let (recco_calls, artist_calls) = {
+        let st = server.state.lock().expect("lock state");
+        (
+            st.count_requests("GET", "/v1/recco/"),
+            st.count_requests("GET", "/v1/artists/"),
+        )
+    };
+    assert_eq!(recco_calls, 1, "13 IDs fit one ReccoBeats batch");
+    assert_eq!(artist_calls, 3);
+
+    let rerun = run_cli(&db, &server.base_url, ["enrich"]);
+    assert_success(&rerun);
+    let rerun_data = parse_stdout(&rerun)["data"].clone();
+    assert_eq!(rerun_data["features_looked_up"], 0);
+    assert_eq!(rerun_data["artists_fetched"], 0);
+    {
+        let st = server.state.lock().expect("lock state");
+        assert_eq!(
+            st.count_requests("GET", "/v1/recco/"),
+            recco_calls,
+            "a rerun must not call ReccoBeats again"
+        );
+        assert_eq!(
+            st.count_requests("GET", "/v1/artists/"),
+            artist_calls,
+            "a rerun must not refetch artists"
+        );
+    }
+
+    let cluster = run_cli(&db, &server.base_url, ["cluster", "Mix Live", "--k", "2"]);
+    assert_success(&cluster);
+    let cards = parse_stdout(&cluster)["data"]["clusters"]
+        .as_array()
+        .expect("cluster cards")
+        .clone();
+    assert_eq!(cards.len(), 2, "{cards:?}");
+    let has_tag = |card: &Value, tag: &str| {
+        card["top_tags"]
+            .as_array()
+            .is_some_and(|tags| tags.iter().any(|t| t == tag))
+    };
+    let calm = cards
+        .iter()
+        .find(|card| has_tag(card, "ambient"))
+        .unwrap_or_else(|| panic!("a cluster tagged ambient: {cards:?}"));
+    let loud = cards
+        .iter()
+        .find(|card| has_tag(card, "techno"))
+        .unwrap_or_else(|| panic!("a cluster tagged techno: {cards:?}"));
+    assert!(
+        calm["median_bpm"].as_f64().is_some_and(|bpm| bpm < 100.0),
+        "{calm}"
+    );
+    assert!(
+        loud["median_bpm"].as_f64().is_some_and(|bpm| bpm > 130.0),
+        "{loud}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unfollow_guards_orphans_across_the_set_salvages_to_liked_and_undo_refollows() {
+    let playlist = |id: &str, name: &str, tracks: &[&str]| {
+        MockPlaylist::generic(
+            id,
+            name,
+            "",
+            "me",
+            &format!("{id}_snap"),
+            tracks
+                .iter()
+                .map(|t| format!("spotify:track:{t}"))
+                .collect(),
+        )
+    };
+    let state = MockState::with_playlists(vec![
+        playlist("old_a", "Old A", &["t1", "t2"]),
+        playlist("old_b", "Old B", &["t2", "t3"]),
+        playlist("keep_c", "Keep C", &["t4"]),
+    ]);
+    let server = spawn_mock_server(state).await;
+    let db = unique_test_db("unfollow");
+    assert_success(&run_cli(&db, &server.base_url, ["sync"]));
+
+    let guarded = run_cli(&db, &server.base_url, ["unfollow", "Old A"]);
+    assert_eq!(guarded.code, 8, "{}", guarded.stderr);
+    let err = error_of(&guarded);
+    assert_eq!(err["code"], "E_WOULD_ORPHAN");
+    assert!(
+        err["msg"]
+            .as_str()
+            .is_some_and(|m| m.contains("1 track(s)")),
+        "only t1 lives nowhere else: {err}"
+    );
+
+    let both = run_cli(&db, &server.base_url, ["unfollow", "Old A", "Old B"]);
+    assert_eq!(both.code, 8, "{}", both.stderr);
+    assert!(
+        error_of(&both)["msg"]
+            .as_str()
+            .is_some_and(|m| m.contains("3 track(s)")),
+        "t2 sits only in the two playlists being unfollowed: {}",
+        both.stderr
+    );
+
+    let plan = run_cli(
+        &db,
+        &server.base_url,
+        ["unfollow", "Old A", "--orphans", "liked"],
+    );
+    assert_success(&plan);
+    let plan_json = parse_stdout(&plan);
+    let steps = plan_json["data"]["steps"].as_array().expect("plan steps");
+    assert_eq!(steps.len(), 2, "{steps:?}");
+    assert_eq!(steps[0]["op"], "save_to_liked");
+    assert_eq!(steps[0]["uris"], json!(["spotify:track:t1"]));
+    assert_eq!(steps[1]["op"], "unfollow_playlist");
+    let plan_id = plan_json["data"]["plan_id"]
+        .as_str()
+        .expect("plan id")
+        .to_owned();
+    let digest = plan_json["data"]["digest"]
+        .as_str()
+        .expect("digest")
+        .to_owned();
+
+    let apply = run_cli(
+        &db,
+        &server.base_url,
+        ["plan", "apply", &plan_id, "--expect", &digest],
+    );
+    assert_success(&apply);
+    assert_eq!(parse_stdout(&apply)["data"]["status"], "completed");
+    {
+        let st = server.state.lock().expect("lock state");
+        assert!(!st.playlists["old_a"].followed);
+        let position = |method: &str, needle: &str| {
+            st.requests
+                .iter()
+                .position(|r| r.method == method && r.target.contains(needle))
+        };
+        let saved = position("PUT", "spotify%3Atrack%3At1").expect("t1 saved to Liked Songs");
+        let unfollowed =
+            position("DELETE", "spotify%3Aplaylist%3Aold_a").expect("Old A unfollowed");
+        assert!(saved < unfollowed, "orphans are saved before any unfollow");
+    }
+
+    let after = run_cli(&db, &server.base_url, ["unfollow", "Old B"]);
+    assert_eq!(after.code, 8, "{}", after.stderr);
+    assert!(
+        error_of(&after)["msg"]
+            .as_str()
+            .is_some_and(|m| m.contains("2 track(s)")),
+        "Old A left the mirror, so t2 now lives only in Old B: {}",
+        after.stderr
+    );
+
+    let undo = run_cli(&db, &server.base_url, ["run", "undo", "r_0001"]);
+    assert_success(&undo);
+    let undo_json = parse_stdout(&undo);
+    assert_eq!(undo_json["data"]["steps"][0]["op"], "follow_playlist");
+    let undo_id = undo_json["data"]["plan_id"]
+        .as_str()
+        .expect("undo plan id")
+        .to_owned();
+    let undo_digest = undo_json["data"]["digest"]
+        .as_str()
+        .expect("undo digest")
+        .to_owned();
+    let undo_apply = run_cli(
+        &db,
+        &server.base_url,
+        ["plan", "apply", &undo_id, "--expect", &undo_digest],
+    );
+    assert_success(&undo_apply);
+    assert!(
+        server.state.lock().expect("lock state").playlists["old_a"].followed,
+        "undo re-follows Old A"
+    );
+
+    server
+        .state
+        .lock()
+        .expect("lock state")
+        .playlists
+        .get_mut("keep_c")
+        .expect("keep_c")
+        .followed = false;
+    let resync = run_cli(&db, &server.base_url, ["sync"]);
+    assert_success(&resync);
+    let resync_data = parse_stdout(&resync)["data"].clone();
+    assert_eq!(
+        resync_data["playlists_hydrated"], 1,
+        "Old A is mirrored again"
+    );
+    assert_eq!(
+        resync_data["playlists_no_longer_followed"], 1,
+        "Keep C was unfollowed in the Spotify app"
+    );
+}
+
+fn free_loopback_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .expect("bind a free port")
+        .local_addr()
+        .expect("free port address")
+        .port()
+}
+
+fn spawn_login(
+    db: &Path,
+    base_url: &str,
+    auth_file: &Path,
+    redirect_uri: &str,
+) -> (Child, Receiver<String>) {
+    let mut child = cli_command(db, base_url, auth_file)
+        .args([
+            "auth",
+            "login",
+            "--client-id",
+            "test_client",
+            "--redirect-uri",
+            redirect_uri,
+            "--no-browser",
+            "--timeout-secs",
+            "30",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn auth login");
+    let stderr = child.stderr.take().expect("login stderr pipe");
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in std::io::BufRead::lines(std::io::BufReader::new(stderr)).map_while(Result::ok) {
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    (child, rx)
+}
+
+/// Reads the login prompt up to the authorize URL and returns its `state`.
+fn wait_for_state(lines: &Receiver<String>, seen: &mut Vec<String>) -> String {
+    loop {
+        let line = lines
+            .recv_timeout(Duration::from_secs(20))
+            .unwrap_or_else(|_| panic!("no authorize URL; stderr so far:\n{}", seen.join("\n")));
+        seen.push(line.clone());
+        if let Some((_, rest)) = line.split_once("state=") {
+            return rest.split('&').next().unwrap_or_default().to_owned();
+        }
+    }
+}
+
+fn paste_line(child: &mut Child, line: &str) {
+    let stdin = child.stdin.as_mut().expect("login stdin pipe");
+    std::io::Write::write_all(stdin, format!("{line}\n").as_bytes()).expect("paste redirect");
+    std::io::Write::flush(stdin).expect("flush paste");
+}
+
+fn hit_callback(port: u16, query: &str) -> String {
+    let mut stream =
+        std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect to login listener");
+    let request = format!(
+        "GET /callback?{query} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+    );
+    std::io::Write::write_all(&mut stream, request.as_bytes()).expect("send callback");
+    let mut page = String::new();
+    let _ = std::io::Read::read_to_string(&mut stream, &mut page);
+    page
+}
+
+fn finish_login(child: Child, lines: &Receiver<String>, mut seen: Vec<String>) -> CliResult {
+    let output = child.wait_with_output().expect("auth login exits");
+    seen.extend(lines.iter());
+    CliResult {
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: seen.join("\n"),
+        code: output.status.code().unwrap_or(-1),
+    }
+}
+
+fn read_auth(auth_file: &Path) -> Value {
+    serde_json::from_str(&std::fs::read_to_string(auth_file).expect("auth file written"))
+        .expect("auth file is JSON")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn auth_login_by_callback_or_paste_rejects_forged_state_and_refreshes_during_sync() {
+    let state = MockState::with_playlists(vec![MockPlaylist::generic(
+        "solo_001",
+        "Solo",
+        "",
+        "me",
+        "solo_snap",
+        vec!["spotify:track:s1".to_owned()],
+    )]);
+    let server = spawn_mock_server(state).await;
+    let db = unique_test_db("auth_login");
+    let auth_file = db.with_extension("auth.json");
+
+    // Browser on this machine: Spotify redirects to the loopback listener.
+    let port = free_loopback_port();
+    let (child, lines) = spawn_login(
+        &db,
+        &server.base_url,
+        &auth_file,
+        &format!("http://127.0.0.1:{port}/callback"),
+    );
+    let mut seen = Vec::new();
+    let oauth_state = wait_for_state(&lines, &mut seen);
+    let page = hit_callback(port, &format!("code=good_code&state={oauth_state}"));
+    assert!(page.starts_with("HTTP/1.1 200"), "{page}");
+    let login = finish_login(child, &lines, seen);
+    assert_success(&login);
+    assert_eq!(parse_stdout(&login)["data"]["user_id"], "me");
+
+    let stored = read_auth(&auth_file);
+    assert_eq!(stored["access_token"], "AT_login_7f3c");
+    assert_eq!(stored["refresh_token"], "RT_one_91b2");
+    assert_eq!(stored["client_id"], "test_client");
+    let mode = std::os::unix::fs::PermissionsExt::mode(
+        &std::fs::metadata(&auth_file)
+            .expect("stat auth file")
+            .permissions(),
+    );
+    assert_eq!(
+        mode & 0o777,
+        0o600,
+        "tokens must be readable only by the user"
+    );
+    {
+        let st = server.state.lock().expect("lock state");
+        let exchange = st
+            .requests
+            .iter()
+            .find(|r| r.target == "/v1/accounts/api/token")
+            .expect("code exchange request");
+        assert!(exchange.body.contains("grant_type=authorization_code"));
+        assert!(exchange.body.contains("code_verifier="));
+        assert!(exchange.body.contains("client_id=test_client"));
+        assert!(
+            !exchange.body.contains("client_secret"),
+            "PKCE sends no secret"
+        );
+    }
+
+    let status = run_cli_with_auth(&db, &server.base_url, &auth_file, ["auth", "status"]);
+    assert_success(&status);
+    assert_eq!(parse_stdout(&status)["data"]["logged_in"], true);
+    for secret in ["AT_login_7f3c", "RT_one_91b2"] {
+        assert!(
+            !status.stdout.contains(secret),
+            "auth status printed a token"
+        );
+        assert!(
+            !login.stdout.contains(secret) && !login.stderr.contains(secret),
+            "auth login printed a token"
+        );
+    }
+
+    // A pasted redirect from another login attempt is refused; the stored login stays.
+    let port = free_loopback_port();
+    let redirect = format!("http://127.0.0.1:{port}/callback");
+    let (mut child, lines) = spawn_login(&db, &server.base_url, &auth_file, &redirect);
+    let mut seen = Vec::new();
+    let _ = wait_for_state(&lines, &mut seen);
+    paste_line(
+        &mut child,
+        &format!("{redirect}?code=good_code&state=forged"),
+    );
+    let forged = finish_login(child, &lines, seen);
+    assert_ne!(forged.code, 0, "{}", forged.stderr);
+    assert_eq!(error_of(&forged)["code"], "E_AUTH");
+    assert_eq!(read_auth(&auth_file)["refresh_token"], "RT_one_91b2");
+
+    // Browser on another machine: the user pastes the URL it landed on.
+    let port = free_loopback_port();
+    let redirect = format!("http://127.0.0.1:{port}/callback");
+    let (mut child, lines) = spawn_login(&db, &server.base_url, &auth_file, &redirect);
+    let mut seen = Vec::new();
+    let oauth_state = wait_for_state(&lines, &mut seen);
+    paste_line(
+        &mut child,
+        &format!("{redirect}?code=good_code&state={oauth_state}"),
+    );
+    assert_success(&finish_login(child, &lines, seen));
+
+    // An expired access token is refreshed before sync; the rotated refresh token is kept.
+    let mut expired = read_auth(&auth_file);
+    expired["expires_at"] = json!(1);
+    std::fs::write(&auth_file, expired.to_string()).expect("write expired auth");
+    let sync = run_cli_with_auth(&db, &server.base_url, &auth_file, ["sync"]);
+    assert_success(&sync);
+    let refreshed = read_auth(&auth_file);
+    assert_eq!(refreshed["access_token"], "AT_fresh_55");
+    assert_eq!(refreshed["refresh_token"], "RT_two_c4");
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock")
+        .as_secs();
+    assert!(refreshed["expires_at"].as_u64().is_some_and(|t| t > now));
+    assert!(
+        server
+            .state
+            .lock()
+            .expect("lock state")
+            .requests
+            .iter()
+            .any(|r| r.target == "/v1/accounts/api/token"
+                && r.body.contains("grant_type=refresh_token")
+                && r.body.contains("refresh_token=RT_one_91b2")),
+        "sync must refresh with the stored refresh token"
+    );
 }

@@ -16,9 +16,193 @@ pub const LIBRARY_URIS_BATCH_LIMIT: usize = 40;
 pub const CATALOG_SEARCH_DEV_LIMIT: usize = 10;
 pub const RECCOBEATS_BATCH_LIMIT: usize = 40;
 
-const MAX_AUTO_RETRY_429: usize = 2;
-const MAX_AUTO_RETRY_AFTER_SECS: u64 = 2;
+pub const SPOTIFY_API_BASE_URL: &str = "https://api.spotify.com/v1";
+pub const SPOTIFY_ACCOUNTS_BASE_URL: &str = "https://accounts.spotify.com";
+pub const RECCOBEATS_BASE_URL: &str = "https://api.reccobeats.com/v1";
+
 const STREAMING_PLAY_THRESHOLD_MS: u64 = 30_000;
+
+/// How long a client waits out rate limits and transient failures before giving up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetryPolicy {
+    /// Automatic retries per request: 429s always, 5xx and dropped connections only for
+    /// requests that are safe to send twice.
+    pub max_retries: usize,
+    /// Longest single pause the client accepts; a longer `Retry-After` fails with
+    /// `E_RATE_LIMITED` and its `retry_after`.
+    pub max_wait_secs: u64,
+}
+
+impl RetryPolicy {
+    /// Fails fast: short interactive commands return `retry_after` to the caller.
+    pub const FAIL_FAST: Self = Self {
+        max_retries: 2,
+        max_wait_secs: 2,
+    };
+    /// Waits out rate limits during long, resumable runs (`sync`, `enrich`, `plan apply`).
+    pub const PATIENT: Self = Self {
+        max_retries: 8,
+        max_wait_secs: 300,
+    };
+}
+
+/// Whether a request may be sent again after a 5xx or a dropped connection. A 429 is always
+/// retried: the server rejected the request without applying it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Replay {
+    /// Reads and idempotent writes (library save/remove, playlist details).
+    Safe,
+    /// Adds, deletes, reorders and creates: a lost response can hide an applied change, so the
+    /// plan ledger verifies and resumes instead of the HTTP layer resending.
+    RateLimitOnly,
+}
+
+const THROTTLE_MIN_GAP: Duration = Duration::from_millis(250);
+const THROTTLE_MAX_GAP: Duration = Duration::from_secs(5);
+
+/// Paces requests to one upstream. A 429 holds every request until `Retry-After` has passed and
+/// doubles the spacing between request starts (250 ms up to 5 s); each success shrinks it by 1%,
+/// so a long run settles just under the upstream's limit.
+#[derive(Debug, Default)]
+struct Throttle {
+    state: std::sync::Mutex<ThrottleState>,
+}
+
+#[derive(Debug, Default)]
+struct ThrottleState {
+    next_start: Option<tokio::time::Instant>,
+    gap: Duration,
+}
+
+impl Throttle {
+    fn lock(&self) -> std::sync::MutexGuard<'_, ThrottleState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    async fn wait_turn(&self) {
+        let start = {
+            let mut st = self.lock();
+            let now = tokio::time::Instant::now();
+            let start = st.next_start.map_or(now, |at| at.max(now));
+            st.next_start = Some(start + st.gap);
+            start
+        };
+        tokio::time::sleep_until(start).await;
+    }
+
+    fn pause(&self, wait: Duration) {
+        let mut st = self.lock();
+        let until = tokio::time::Instant::now() + wait;
+        st.next_start = Some(st.next_start.map_or(until, |at| at.max(until)));
+    }
+
+    fn slow_down(&self) {
+        let mut st = self.lock();
+        st.gap = (st.gap * 2).clamp(THROTTLE_MIN_GAP, THROTTLE_MAX_GAP);
+    }
+
+    fn speed_up(&self) {
+        let mut st = self.lock();
+        let gap = st.gap.saturating_sub(st.gap / 100);
+        st.gap = if gap < Duration::from_millis(10) {
+            Duration::ZERO
+        } else {
+            gap
+        };
+    }
+}
+
+fn parse_retry_after(resp: &reqwest::Response) -> Option<u64> {
+    resp.headers()
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+}
+
+/// Sends one request through `throttle`. Waits out 429s (`Retry-After`, else 1 s, 2 s, 4 s ...),
+/// and for [`Replay::Safe`] requests also retries 5xx responses and dropped connections with the
+/// same backoff. Returns the first non-retried response; the caller maps its status.
+async fn send_paced<F>(
+    throttle: &Throttle,
+    retry: RetryPolicy,
+    upstream: &str,
+    context: &str,
+    replay: Replay,
+    mut build_req: F,
+) -> Result<reqwest::Response>
+where
+    F: FnMut() -> reqwest::RequestBuilder,
+{
+    let backoff_secs = |attempt: usize| (1u64 << attempt.min(8)).min(retry.max_wait_secs);
+    let mut attempt = 0usize;
+    loop {
+        throttle.wait_turn().await;
+        let can_retry = attempt < retry.max_retries;
+        let (wait_secs, reason) = match build_req().send().await {
+            Ok(resp) if resp.status().as_u16() == 429 => {
+                throttle.slow_down();
+                let wait = parse_retry_after(&resp).unwrap_or_else(|| backoff_secs(attempt));
+                throttle.pause(Duration::from_secs(wait));
+                if !can_retry || wait > retry.max_wait_secs {
+                    return Err(SpotiError::new(
+                        ErrorCode::ERateLimited,
+                        format!(
+                            "{upstream} rate limit reached during {context} (retry after {wait}s)"
+                        ),
+                    )
+                    .with_retry_after(wait));
+                }
+                let _ = resp.bytes().await;
+                (wait, "rate limit")
+            }
+            Ok(resp) if resp.status().is_server_error() && replay == Replay::Safe && can_retry => {
+                let _ = resp.bytes().await;
+                (backoff_secs(attempt), "server error")
+            }
+            Ok(resp) => {
+                if resp.status().is_success() {
+                    throttle.speed_up();
+                }
+                return Ok(resp);
+            }
+            Err(_) if replay == Replay::Safe && can_retry => {
+                (backoff_secs(attempt), "connection error")
+            }
+            Err(err) => {
+                return Err(SpotiError::new(
+                    ErrorCode::ENetwork,
+                    format!("{context} failed: {err}"),
+                ));
+            }
+        };
+        throttle.pause(Duration::from_secs(wait_secs));
+        attempt += 1;
+        if wait_secs >= 2 && std::io::IsTerminal::is_terminal(&std::io::stderr()) {
+            eprintln!(
+                "spoticli: {upstream} {reason} during {context}; waiting {wait_secs}s (retry {attempt}/{})",
+                retry.max_retries
+            );
+        }
+    }
+}
+
+fn random_url_safe(bytes: usize) -> Result<String> {
+    let mut buf = vec![0u8; bytes];
+    getrandom::fill(&mut buf).map_err(|err| {
+        SpotiError::new(
+            ErrorCode::EInternal,
+            format!("system random source failed: {err}"),
+        )
+    })?;
+    Ok(URL_SAFE_NO_PAD.encode(buf))
+}
+
+/// Returns a fresh random OAuth `state` value (128 bits, URL-safe).
+pub fn random_oauth_state() -> Result<String> {
+    random_url_safe(16)
+}
 
 pub const DEFAULT_SCOPES: &[&str] = &[
     "playlist-read-private",
@@ -62,14 +246,142 @@ impl PkceChallenge {
         })
     }
 
-    pub fn authorization_url(&self, client_id: &str, state: &str, scopes: &[&str]) -> String {
+    /// Generates a fresh random 86-character verifier (64 random bytes) for one login.
+    pub fn generate(redirect_uri: &str) -> Result<Self> {
+        Self::from_verifier_and_redirect(random_url_safe(64)?, redirect_uri)
+    }
+
+    pub fn authorization_url(
+        &self,
+        accounts_base_url: &str,
+        client_id: &str,
+        state: &str,
+        scopes: &[&str],
+    ) -> String {
         let scope_joined = scopes.join("%20");
-        let encoded_redirect = url_encode(&self.redirect_uri);
         format!(
-            "https://accounts.spotify.com/authorize?response_type=code&client_id={client_id}&redirect_uri={encoded_redirect}&code_challenge_method=S256&code_challenge={}&state={state}&scope={scope_joined}",
-            self.challenge
+            "{}/authorize?response_type=code&client_id={}&redirect_uri={}&code_challenge_method=S256&code_challenge={}&state={}&scope={scope_joined}",
+            accounts_base_url.trim_end_matches('/'),
+            url_encode(client_id),
+            url_encode(&self.redirect_uri),
+            self.challenge,
+            url_encode(state),
         )
     }
+}
+
+/// Token payload from `POST /api/token` (authorization code or refresh grant).
+#[derive(Debug, Clone, Deserialize)]
+pub struct TokenResponse {
+    pub access_token: String,
+    pub expires_in: u64,
+    pub refresh_token: Option<String>,
+    pub scope: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TokenErrorBody {
+    error: Option<String>,
+    error_description: Option<String>,
+}
+
+/// PKCE client for the Spotify Accounts service (no client secret).
+#[derive(Debug, Clone)]
+pub struct AccountsClient {
+    http: reqwest::Client,
+    base_url: String,
+}
+
+impl AccountsClient {
+    pub fn new(base_url: impl Into<String>) -> Result<Self> {
+        Ok(Self {
+            http: build_http_client()?,
+            base_url: base_url.into().trim_end_matches('/').to_owned(),
+        })
+    }
+
+    /// Exchanges an authorization code for tokens (`grant_type=authorization_code`).
+    pub async fn exchange_code(
+        &self,
+        client_id: &str,
+        code: &str,
+        pkce: &PkceChallenge,
+    ) -> Result<TokenResponse> {
+        self.token_request(&[
+            ("grant_type", "authorization_code"),
+            ("code", code),
+            ("redirect_uri", &pkce.redirect_uri),
+            ("client_id", client_id),
+            ("code_verifier", &pkce.verifier),
+        ])
+        .await
+    }
+
+    /// Exchanges a refresh token for a new access token (`grant_type=refresh_token`).
+    /// Spotify may rotate the refresh token; callers must store the returned one when present.
+    pub async fn refresh(&self, client_id: &str, refresh_token: &str) -> Result<TokenResponse> {
+        self.token_request(&[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refresh_token),
+            ("client_id", client_id),
+        ])
+        .await
+    }
+
+    async fn token_request(&self, form: &[(&str, &str)]) -> Result<TokenResponse> {
+        let url = format!("{}/api/token", self.base_url);
+        let resp = self
+            .http
+            .post(&url)
+            .form(form)
+            .send()
+            .await
+            .map_err(|err| {
+                SpotiError::new(ErrorCode::ENetwork, format!("token request failed: {err}"))
+            })?;
+        let status = resp.status().as_u16();
+        let body = resp.text().await.map_err(|err| {
+            SpotiError::new(
+                ErrorCode::ENetwork,
+                format!("token response read failed: {err}"),
+            )
+        })?;
+        if (200..300).contains(&status) {
+            return serde_json::from_str(&body).map_err(|err| {
+                SpotiError::new(
+                    ErrorCode::EInternal,
+                    format!("unexpected token JSON payload: {err}"),
+                )
+            });
+        }
+        let detail = serde_json::from_str::<TokenErrorBody>(&body)
+            .ok()
+            .map(|e| {
+                format!(
+                    "{}: {}",
+                    e.error.unwrap_or_default(),
+                    e.error_description.unwrap_or_default()
+                )
+            })
+            .unwrap_or(body);
+        Err(SpotiError::new(
+            ErrorCode::EAuth,
+            format!("Spotify token endpoint returned HTTP {status} ({detail})"),
+        )
+        .with_fix("spoticli auth login"))
+    }
+}
+
+fn build_http_client() -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .build()
+        .map_err(|err| {
+            SpotiError::new(
+                ErrorCode::ENetwork,
+                format!("http client build failed: {err}"),
+            )
+        })
 }
 
 /// Enforces Spotify's 2025-2026 loopback redirect URI rule:
@@ -120,6 +432,25 @@ pub struct SpotifyClient {
     http: reqwest::Client,
     base_url: String,
     access_token: String,
+    retry: RetryPolicy,
+    /// Shared by clones: Spotify limits the app, not one client value.
+    throttle: std::sync::Arc<Throttle>,
+}
+
+/// `GET /me` profile (Development Mode keeps `id` and `display_name`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserProfile {
+    pub id: String,
+    pub display_name: Option<String>,
+}
+
+/// `GET /artists/{id}` subset used for genre tags.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtistInfo {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub genres: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -153,6 +484,8 @@ pub struct RemoteItem {
     pub isrc: Option<String>,
     pub added_at: Option<String>,
     pub playable: Option<bool>,
+    /// Spotify artist IDs in credit order (empty for local files, episodes and unavailable slots).
+    pub artist_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -238,6 +571,7 @@ struct SpotifyMediaObject {
 
 #[derive(Debug, Deserialize)]
 struct SpotifyArtist {
+    id: Option<String>,
     name: Option<String>,
 }
 
@@ -287,6 +621,7 @@ impl SpotifyPlaylistEntry {
                     isrc: None,
                     added_at,
                     playable: None,
+                    artist_ids: Vec::new(),
                 }
             } else {
                 RemoteItem {
@@ -300,6 +635,7 @@ impl SpotifyPlaylistEntry {
                     isrc: None,
                     added_at,
                     playable: Some(false),
+                    artist_ids: Vec::new(),
                 }
             };
         };
@@ -322,9 +658,17 @@ impl SpotifyPlaylistEntry {
         let track_id = media.id.filter(|s| !s.is_empty());
         let title = media.name.unwrap_or_default();
 
-        let artists_joined = media
-            .artists
-            .unwrap_or_default()
+        let artists = media.artists.unwrap_or_default();
+        let artist_ids: Vec<String> = if kind == ItemKind::Track {
+            artists
+                .iter()
+                .filter_map(|a| a.id.clone())
+                .filter(|id| !id.is_empty())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let artists_joined = artists
             .into_iter()
             .filter_map(|a| a.name)
             .filter(|n| !n.is_empty())
@@ -381,33 +725,52 @@ impl SpotifyPlaylistEntry {
             isrc,
             added_at,
             playable: media.is_playable,
+            artist_ids,
         }
     }
 }
 
 impl SpotifyClient {
     pub fn new(access_token: impl Into<String>) -> Result<Self> {
-        Self::with_base_url("https://api.spotify.com/v1", access_token)
+        Self::with_base_url(SPOTIFY_API_BASE_URL, access_token)
     }
 
     pub fn with_base_url(
         base_url: impl Into<String>,
         access_token: impl Into<String>,
     ) -> Result<Self> {
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(20))
-            .build()
-            .map_err(|err| {
-                SpotiError::new(
-                    ErrorCode::ENetwork,
-                    format!("http client build failed: {err}"),
-                )
-            })?;
         Ok(Self {
-            http,
+            http: build_http_client()?,
             base_url: base_url.into().trim_end_matches('/').to_owned(),
             access_token: access_token.into(),
+            retry: RetryPolicy::FAIL_FAST,
+            throttle: std::sync::Arc::default(),
         })
+    }
+
+    #[must_use]
+    pub fn with_retry_policy(mut self, retry: RetryPolicy) -> Self {
+        self.retry = retry;
+        self
+    }
+
+    /// Returns the authenticated user's profile via `GET /me`.
+    pub async fn current_user(&self) -> Result<UserProfile> {
+        let url = format!("{}/me", self.base_url);
+        let resp = self
+            .send_with_backoff("get current user", Replay::Safe, || self.http.get(&url))
+            .await?;
+        Self::decode_response(resp).await
+    }
+
+    /// Fetches one artist via `GET /artists/{id}` (the batch `GET /artists` endpoint was
+    /// removed for Development Mode in February 2026).
+    pub async fn get_artist(&self, artist_id: &str) -> Result<ArtistInfo> {
+        let url = format!("{}/artists/{}", self.base_url, url_encode(artist_id));
+        let resp = self
+            .send_with_backoff("get artist", Replay::Safe, || self.http.get(&url))
+            .await?;
+        Self::decode_response(resp).await
     }
 
     /// Lists all playlists visible to the authenticated user via paginated `GET /me/playlists`.
@@ -421,7 +784,7 @@ impl SpotifyClient {
                 self.base_url
             );
             let resp = self
-                .send_with_backoff("list playlists", || self.http.get(&url))
+                .send_with_backoff("list playlists", Replay::Safe, || self.http.get(&url))
                 .await?;
             let page: SpotifyPage<Option<SpotifyPlaylistItem>> =
                 Self::decode_response(resp).await?;
@@ -474,7 +837,7 @@ impl SpotifyClient {
                 self.base_url
             );
             let resp = self
-                .send_with_backoff("fetch playlist items", || self.http.get(&url))
+                .send_with_backoff("fetch playlist items", Replay::Safe, || self.http.get(&url))
                 .await?;
             if resp.status().as_u16() == 403 {
                 return Ok(RemotePlaylistItemsOutcome::Restricted);
@@ -526,7 +889,9 @@ impl SpotifyClient {
                 body.insert("position".to_owned(), serde_json::json!(pos + inserted));
             }
             let resp = self
-                .send_with_backoff("add playlist items", || self.http.post(&url).json(&body))
+                .send_with_backoff("add playlist items", Replay::RateLimitOnly, || {
+                    self.http.post(&url).json(&body)
+                })
                 .await?;
             if let Some(snap) = Self::decode_snapshot_response(resp).await? {
                 latest_snapshot = Some(snap);
@@ -569,7 +934,7 @@ impl SpotifyClient {
                 );
             }
             let resp = self
-                .send_with_backoff("delete playlist items", || {
+                .send_with_backoff("delete playlist items", Replay::RateLimitOnly, || {
                     self.http.delete(&url).json(&body)
                 })
                 .await?;
@@ -607,7 +972,9 @@ impl SpotifyClient {
         }
 
         let resp = self
-            .send_with_backoff("reorder playlist items", || self.http.put(&url).json(&body))
+            .send_with_backoff("reorder playlist items", Replay::RateLimitOnly, || {
+                self.http.put(&url).json(&body)
+            })
             .await?;
         Self::decode_snapshot_response(resp).await
     }
@@ -640,7 +1007,7 @@ impl SpotifyClient {
         let encoded_id = url_encode(playlist_id);
         let url = format!("{}/playlists/{encoded_id}", self.base_url);
         let resp = self
-            .send_with_backoff("update playlist details", || {
+            .send_with_backoff("update playlist details", Replay::Safe, || {
                 self.http.put(&url).json(&body)
             })
             .await?;
@@ -664,7 +1031,7 @@ impl SpotifyClient {
                 self.base_url
             );
             let resp = self
-                .send_with_backoff("fetch liked tracks", || self.http.get(&url))
+                .send_with_backoff("fetch liked tracks", Replay::Safe, || self.http.get(&url))
                 .await?;
             let page: SpotifyPage<SpotifyPlaylistEntry> = Self::decode_response(resp).await?;
             if let Some(total) = page.total {
@@ -716,7 +1083,9 @@ impl SpotifyClient {
             "public": public,
         });
         let resp = self
-            .send_with_backoff("create playlist", || self.http.post(&url).json(&body))
+            .send_with_backoff("create playlist", Replay::RateLimitOnly, || {
+                self.http.post(&url).json(&body)
+            })
             .await?;
 
         Self::decode_response(resp).await
@@ -733,7 +1102,7 @@ impl SpotifyClient {
                 .join(",");
             let url = format!("{}/me/library?uris={joined}", self.base_url);
             let resp = self
-                .send_with_backoff("library save", || self.http.put(&url))
+                .send_with_backoff("library save", Replay::Safe, || self.http.put(&url))
                 .await?;
             Self::ensure_success(resp).await?;
             calls += 1;
@@ -752,7 +1121,7 @@ impl SpotifyClient {
                 .join(",");
             let url = format!("{}/me/library?uris={joined}", self.base_url);
             let resp = self
-                .send_with_backoff("library remove", || self.http.delete(&url))
+                .send_with_backoff("library remove", Replay::Safe, || self.http.delete(&url))
                 .await?;
             Self::ensure_success(resp).await?;
             calls += 1;
@@ -763,44 +1132,21 @@ impl SpotifyClient {
     async fn send_with_backoff<F>(
         &self,
         context: &str,
+        replay: Replay,
         mut build_req: F,
     ) -> Result<reqwest::Response>
     where
         F: FnMut() -> reqwest::RequestBuilder,
     {
-        let mut retries = 0usize;
-        loop {
-            let resp = build_req()
-                .bearer_auth(&self.access_token)
-                .send()
-                .await
-                .map_err(|err| {
-                    SpotiError::new(ErrorCode::ENetwork, format!("{context} failed: {err}"))
-                })?;
-
-            if resp.status().as_u16() == 429 {
-                let retry_after = Self::parse_retry_after(&resp);
-                if retries < MAX_AUTO_RETRY_429
-                    && let Some(secs) = retry_after
-                    && secs <= MAX_AUTO_RETRY_AFTER_SECS
-                {
-                    let _ = resp.bytes().await;
-                    retries += 1;
-                    tokio::time::sleep(Duration::from_secs(secs)).await;
-                    continue;
-                }
-                return Err(Self::map_http_error(resp).await);
-            }
-
-            return Ok(resp);
-        }
-    }
-
-    fn parse_retry_after(resp: &reqwest::Response) -> Option<u64> {
-        resp.headers()
-            .get("retry-after")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.trim().parse::<u64>().ok())
+        send_paced(
+            &self.throttle,
+            self.retry,
+            "Spotify",
+            context,
+            replay,
+            || build_req().bearer_auth(&self.access_token),
+        )
+        .await
     }
 
     async fn ensure_success(resp: reqwest::Response) -> Result<()> {
@@ -847,7 +1193,7 @@ impl SpotifyClient {
 
     async fn map_http_error(resp: reqwest::Response) -> SpotiError {
         let status = resp.status().as_u16();
-        let retry_after = Self::parse_retry_after(&resp);
+        let retry_after = parse_retry_after(&resp);
         let body = resp.text().await.unwrap_or_default();
 
         match status {
@@ -969,10 +1315,13 @@ pub fn parse_streaming_history_json(raw_json: &str) -> Result<Vec<StreamingTrack
     Ok(stats)
 }
 
+/// `ReccoBeats` audio-features client. It waits out rate limits like `RetryPolicy::PATIENT`,
+/// since only the resumable `enrich` run uses it.
 #[derive(Debug, Clone)]
 pub struct ReccoBeatsClient {
     http: reqwest::Client,
     base_url: String,
+    throttle: std::sync::Arc<Throttle>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -993,64 +1342,73 @@ struct ReccoFeatureItem {
 }
 
 impl ReccoBeatsClient {
-    pub fn new() -> Result<Self> {
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(20))
-            .build()
-            .map_err(|err| {
-                SpotiError::new(
-                    ErrorCode::ENetwork,
-                    format!("http client build failed: {err}"),
-                )
-            })?;
+    pub fn new(base_url: impl Into<String>) -> Result<Self> {
         Ok(Self {
-            http,
-            base_url: "https://api.reccobeats.com/v1".to_owned(),
+            http: build_http_client()?,
+            base_url: base_url.into().trim_end_matches('/').to_owned(),
+            throttle: std::sync::Arc::default(),
         })
     }
 
-    pub async fn fetch_audio_features(
+    /// Fetches audio features for one batch of at most [`RECCOBEATS_BATCH_LIMIT`] Spotify track
+    /// IDs. `ReccoBeats` omits tracks it does not know, so the result can be shorter than the input.
+    pub async fn fetch_audio_features_batch(
         &self,
         spotify_track_ids: &[String],
     ) -> Result<Vec<(String, AudioFeatures)>> {
-        let mut results = Vec::new();
-        for chunk in spotify_track_ids.chunks(RECCOBEATS_BATCH_LIMIT) {
-            let ids_param = chunk.join(",");
-            let url = format!("{}/audio-features?ids={ids_param}", self.base_url);
-            let resp = self.http.get(url).send().await.map_err(|err| {
-                SpotiError::new(
-                    ErrorCode::ENetwork,
-                    format!("reccobeats request failed: {err}"),
-                )
-            })?;
-            if !resp.status().is_success() {
-                continue;
-            }
-            let payload: ReccoFeaturesBatch = resp.json().await.map_err(|err| {
-                SpotiError::new(
-                    ErrorCode::EInternal,
-                    format!("reccobeats decode failed: {err}"),
-                )
-            })?;
-            for item in payload.content {
-                if let Some(href) = item.href
-                    && let Some(tid) = href.rsplit('/').next()
-                {
-                    results.push((
-                        tid.to_owned(),
-                        AudioFeatures {
-                            tempo: item.tempo,
-                            energy: item.energy,
-                            valence: item.valence,
-                            danceability: item.danceability,
-                            acousticness: item.acousticness,
-                            instrumentalness: item.instrumentalness,
-                        },
-                    ));
-                }
-            }
+        if spotify_track_ids.len() > RECCOBEATS_BATCH_LIMIT {
+            return Err(SpotiError::new(
+                ErrorCode::EBadArg,
+                format!("ReccoBeats accepts at most {RECCOBEATS_BATCH_LIMIT} ids per request"),
+            ));
         }
-        Ok(results)
+        let ids_param = spotify_track_ids
+            .iter()
+            .map(|id| url_encode(id))
+            .collect::<Vec<_>>()
+            .join(",");
+        let url = format!("{}/audio-features?ids={ids_param}", self.base_url);
+        let resp = send_paced(
+            &self.throttle,
+            RetryPolicy::PATIENT,
+            "ReccoBeats",
+            "audio features lookup",
+            Replay::Safe,
+            || self.http.get(&url),
+        )
+        .await?;
+        let status = resp.status().as_u16();
+        if !resp.status().is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(SpotiError::new(
+                ErrorCode::ENetwork,
+                format!("ReccoBeats HTTP {status}: {body}"),
+            ));
+        }
+        let payload: ReccoFeaturesBatch = resp.json().await.map_err(|err| {
+            SpotiError::new(
+                ErrorCode::EInternal,
+                format!("reccobeats decode failed: {err}"),
+            )
+        })?;
+        Ok(payload
+            .content
+            .into_iter()
+            .filter_map(|item| {
+                let tid = item.href.as_deref()?.rsplit('/').next()?.to_owned();
+                Some((
+                    tid,
+                    AudioFeatures {
+                        tempo: item.tempo,
+                        energy: item.energy,
+                        valence: item.valence,
+                        danceability: item.danceability,
+                        acousticness: item.acousticness,
+                        instrumentalness: item.instrumentalness,
+                    },
+                ))
+            })
+            .collect())
     }
 }
 

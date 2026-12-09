@@ -564,7 +564,8 @@ fn ambiguous_prefix_name_resolution_and_pkce_exit_contracts_are_stable() {
         &db,
         strings(&[
             "auth",
-            "pkce-url",
+            "login",
+            "--no-browser",
             "--client-id",
             "abc",
             "--redirect-uri",

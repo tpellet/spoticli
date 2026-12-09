@@ -64,6 +64,10 @@ pub enum PlanStep {
         playlist_id: String,
         uri: String,
     },
+    FollowPlaylist {
+        playlist_id: String,
+        uri: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -282,6 +286,114 @@ pub fn compile_remove_occurrences_plan<S: std::hash::BuildHasher>(
     })
 }
 
+/// Compiles a plan that unfollows one or more playlists.
+///
+/// A track is orphaned when it is not in Liked Songs and every mirrored playlist holding it is
+/// in the unfollow set, so the guard holds across the whole set, not per playlist. With
+/// [`OrphanPolicy::SalvageToLiked`] orphans are saved to Liked Songs before any unfollow.
+/// Unfollowed playlists keep their items on Spotify; `run undo` re-follows them.
+pub fn compile_unfollow_plan(
+    plan_id: &str,
+    targets: &[(PlaylistRecord, Vec<OccurrenceRow>)],
+    orphan_policy: OrphanPolicy,
+) -> Result<CompiledPlan> {
+    let mut seen_playlists: HashSet<&str> = HashSet::new();
+    let unique_targets: Vec<&(PlaylistRecord, Vec<OccurrenceRow>)> = targets
+        .iter()
+        .filter(|(pl, _)| seen_playlists.insert(pl.id.as_str()))
+        .collect();
+    if unique_targets.is_empty() {
+        return Err(SpotiError::new(
+            ErrorCode::EBadArg,
+            "unfollow needs at least one playlist",
+        ));
+    }
+
+    // uri -> (target playlists holding it, mirrored playlists holding it, liked)
+    let mut holders: BTreeMap<&str, (HashSet<&str>, usize, bool)> = BTreeMap::new();
+    let mut input_occurrences = 0usize;
+    let mut local_preserved = 0usize;
+    for (pl, rows) in &unique_targets {
+        input_occurrences += rows.len();
+        for row in rows {
+            if row.kind == ItemKind::Local {
+                local_preserved += 1;
+                continue;
+            }
+            if row.kind != ItemKind::Track {
+                continue;
+            }
+            if let Some(uri) = row.uri.as_deref() {
+                let entry = holders.entry(uri).or_insert((HashSet::new(), 0, false));
+                entry.0.insert(pl.id.as_str());
+                entry.1 = entry.1.max(row.playlist_count);
+                entry.2 |= row.liked;
+            }
+        }
+    }
+    let orphan_uris: Vec<String> = holders
+        .iter()
+        .filter(|(_, (in_targets, mirrored, liked))| !*liked && *mirrored <= in_targets.len())
+        .map(|(uri, _)| (*uri).to_owned())
+        .collect();
+
+    if !orphan_uris.is_empty() && orphan_policy == OrphanPolicy::Forbid {
+        return Err(SpotiError::new(
+            ErrorCode::EWouldOrphan,
+            format!(
+                "unfollowing would leave {} track(s) in none of your other playlists or Liked Songs",
+                orphan_uris.len()
+            ),
+        )
+        .with_fix("pass `--orphans liked` to save them to Liked Songs first, or `--orphans allow`"));
+    }
+
+    let mut steps = Vec::new();
+    let mut calls = 0usize;
+    if !orphan_uris.is_empty() && orphan_policy == OrphanPolicy::SalvageToLiked {
+        let batches = orphan_uris.len().div_ceil(LIBRARY_URIS_BATCH_LIMIT);
+        calls += batches;
+        steps.push(PlanStep::SaveToLiked {
+            uris: orphan_uris.clone(),
+            api_batches: batches,
+        });
+    }
+    for (pl, _) in &unique_targets {
+        calls += 1;
+        steps.push(PlanStep::UnfollowPlaylist {
+            playlist_id: pl.id.clone(),
+            uri: format!("spotify:playlist:{}", pl.id),
+        });
+    }
+
+    let accounting = ConservationAccounting {
+        input_occurrences,
+        assigned_occurrences: 0,
+        held_in_source: input_occurrences,
+        source_removals: 0,
+        orphaned_tracks: if orphan_policy == OrphanPolicy::Allow {
+            orphan_uris.len()
+        } else {
+            0
+        },
+        local_preserved,
+        estimated_api_calls: calls,
+    };
+    let digest = PlanDigest::compute(&(&steps, &accounting)).0;
+    Ok(CompiledPlan {
+        plan_id: plan_id.to_owned(),
+        digest,
+        risk: "unfollow".to_owned(),
+        source: unique_targets
+            .iter()
+            .map(|(pl, _)| pl.short_ref.as_str())
+            .collect::<Vec<_>>()
+            .join(","),
+        accounting,
+        steps,
+    })
+}
+
 pub fn compile_lis_sort_plan(
     plan_id: &str,
     playlist: &PlaylistRecord,
@@ -457,6 +569,9 @@ pub trait RemotePort {
 
     /// Unfollows a playlist/library URI via `DELETE /me/library`.
     fn unfollow_uri(&mut self, uri: &str) -> impl Future<Output = Result<()>>;
+
+    /// Follows a playlist/library URI via `PUT /me/library`.
+    fn follow_uri(&mut self, uri: &str) -> impl Future<Output = Result<()>>;
 }
 
 /// Executes or resumes a `CompiledPlan` against `port`, updating `run` in place so any network
@@ -670,6 +785,10 @@ async fn execute_step(
             port.unfollow_uri(&target_uri).await?;
             Ok(None)
         }
+        PlanStep::FollowPlaylist { uri, .. } => {
+            port.follow_uri(uri).await?;
+            Ok(None)
+        }
     }
 }
 
@@ -744,6 +863,7 @@ pub fn compile_undo_plan(
         "reorder_lis" | "undo_reorder_lis" => {
             compile_undo_reorder_lis(undo_plan_id, run, original_plan)
         }
+        "unfollow" => Ok(compile_undo_unfollow(undo_plan_id, run, original_plan)),
         other => Err(SpotiError::new(
             ErrorCode::EBadArg,
             format!("automatic compensating undo is not supported for plan risk `{other}`"),
@@ -796,6 +916,53 @@ fn compile_undo_additive_split(
         plan_id: undo_plan_id.to_owned(),
         digest,
         risk: "undo_additive_split".to_owned(),
+        source: original_plan.source.clone(),
+        accounting,
+        steps,
+    }
+}
+
+/// Re-follows every playlist the run unfollowed (or may have unfollowed, when the outcome of an
+/// in-flight step is unknown; following is idempotent). Tracks salvaged into Liked Songs stay.
+fn compile_undo_unfollow(
+    undo_plan_id: &str,
+    run: &RunRecord,
+    original_plan: &CompiledPlan,
+) -> CompiledPlan {
+    let steps: Vec<PlanStep> = original_plan
+        .steps
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, step)| match step {
+            PlanStep::UnfollowPlaylist { playlist_id, uri }
+                if run.status == RunStatus::Completed
+                    || matches!(
+                        run.step_states.get(idx),
+                        Some(StepState::Confirmed { .. } | StepState::InFlight)
+                    ) =>
+            {
+                Some(PlanStep::FollowPlaylist {
+                    playlist_id: playlist_id.clone(),
+                    uri: uri.clone(),
+                })
+            }
+            _ => None,
+        })
+        .collect();
+    let accounting = ConservationAccounting {
+        input_occurrences: original_plan.accounting.input_occurrences,
+        assigned_occurrences: 0,
+        held_in_source: original_plan.accounting.input_occurrences,
+        source_removals: 0,
+        orphaned_tracks: 0,
+        local_preserved: original_plan.accounting.local_preserved,
+        estimated_api_calls: steps.len(),
+    };
+    let digest = PlanDigest::compute(&(&steps, &accounting)).0;
+    CompiledPlan {
+        plan_id: undo_plan_id.to_owned(),
+        digest,
+        risk: "undo_unfollow".to_owned(),
         source: original_plan.source.clone(),
         accounting,
         steps,
