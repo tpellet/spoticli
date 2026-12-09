@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
 use directories::ProjectDirs;
 use spoticli_api::{
     CATALOG_SEARCH_DEV_LIMIT, DEFAULT_SCOPES, LIBRARY_URIS_BATCH_LIMIT, PLAYLIST_ITEMS_READ_LIMIT,
@@ -14,19 +14,23 @@ use spoticli_api::{
     parse_streaming_history_json,
 };
 use spoticli_core::{
-    Coverage, EnvelopeMeta, ErrorCode, NextStep, OccurrenceRow, OutputFormat, PlaylistRecord,
-    ResponseEnvelope, Result, SpotiError, parse_query, render_value,
+    CandidateMatch, Coverage, EnvelopeMeta, ErrorCode, NextStep, OccurrenceRow, OutputFormat,
+    PlaylistRecord, RefKind, ResponseEnvelope, Result, SpotiError, parse_query, parse_ref,
+    render_value,
 };
 use spoticli_graph::{
-    DedupeBy, KeepOccurrence, RangeMove, audit_dead_playlists, audit_potpourri_playlists,
-    boundary_candidates, cluster_occurrences, plan_dedupe_removals, sequence_energy_arc,
+    ClusterRun, DedupeBy, KeepOccurrence, RangeMove, apply_cluster_overrides, audit_dead_playlists,
+    audit_potpourri_playlists, boundary_candidates, cluster_occurrences, plan_dedupe_removals,
+    sequence_energy_arc,
 };
 use spoticli_search::{SearchMode, build_pack, hybrid_search};
 use spoticli_store::{IngestItem, SelectRequest, Store};
 use spoticli_tx::{
-    CompiledPlan, OrphanPolicy, RemotePort, RunRecord, RunStatus, compile_lis_sort_plan,
-    compile_remove_occurrences_plan, compile_split_plan, compile_undo_plan, compile_unfollow_plan,
-    execute_or_resume_plan, verify_expected_digest,
+    CompiledPlan, OrphanPolicy, PlanStep, RemotePort, RunRecord, RunStatus, StepState,
+    compile_add_items_plan, compile_create_playlist_plan, compile_lis_sort_plan,
+    compile_move_items_plan, compile_remove_occurrences_plan, compile_rename_playlist_plan,
+    compile_split_plan, compile_undo_plan, compile_unfollow_plan, execute_or_resume_plan,
+    verify_expected_digest,
 };
 
 const KNOWN_TOP_SUBCOMMANDS: &[&str] = &[
@@ -42,6 +46,10 @@ const KNOWN_TOP_SUBCOMMANDS: &[&str] = &[
     "audit",
     "cluster",
     "split",
+    "create",
+    "add",
+    "move",
+    "rename",
     "dedupe",
     "rm",
     "sort",
@@ -75,9 +83,36 @@ const READ_ONLY_SUBCOMMANDS: &[&str] = &[
 
 const MUTATING_COMMANDS_AND_ALIASES: &[&str] = &[
     "sync", "enrich", "split", "dedupe", "dedup", "rm", "remove", "delete", "del", "sort", "plan",
-    "run", "history", "export", "auth", "unfollow", "new", "create", "add", "move", "mv",
-    "replace",
+    "run", "history", "export", "auth", "unfollow", "new", "create", "add", "copy", "cp", "append",
+    "merge", "move", "mv", "rename", "edit", "replace",
 ];
+
+const ALL_ERROR_CODES: &[ErrorCode] = &[
+    ErrorCode::EBadArg,
+    ErrorCode::EUnknownCmd,
+    ErrorCode::ENotFound,
+    ErrorCode::EAmbiguous,
+    ErrorCode::EAuth,
+    ErrorCode::EScope,
+    ErrorCode::EPremiumRequired,
+    ErrorCode::ERateLimited,
+    ErrorCode::EQuota,
+    ErrorCode::EStale,
+    ErrorCode::ENotEnriched,
+    ErrorCode::ESnapshotConflict,
+    ErrorCode::EExpectMismatch,
+    ErrorCode::EWouldOrphan,
+    ErrorCode::ELocalUnrepresentable,
+    ErrorCode::ERestrictedSource,
+    ErrorCode::EOutcomeUnknown,
+    ErrorCode::ERunPartial,
+    ErrorCode::EVerifyFailed,
+    ErrorCode::ENetwork,
+    ErrorCode::EInternal,
+];
+
+const PLAN_COMPACT_THRESHOLD: usize = 200;
+const PLAN_COMPACT_PREVIEW: usize = 20;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -140,14 +175,20 @@ pub enum Command {
         #[arg(long)]
         skip_genres: bool,
     },
-    /// List mirrored playlists (supports virtual folder tree and filter expressions)
+    /// List mirrored playlists (supports virtual folder tree, filter expressions, and pagination)
     Ls {
-        /// Render virtual folder hierarchy from `[Group] Name` or `Group / Name` prefixes
+        /// Render virtual folder hierarchy from `[Group] Name`, `Group / Name`, or `Group · Name` prefixes
         #[arg(long)]
         tree: bool,
-        /// Filter playlists by name substring
-        #[arg(long = "where")]
+        /// Filter playlists (`owned:`, `collab:`, `public:`, `coverage:`, `owner:`, `name:`, `items:`, `-` negation, or text)
+        #[arg(long = "where", allow_hyphen_values = true)]
         where_expr: Option<String>,
+        /// Maximum playlists emitted on stdout
+        #[arg(long)]
+        limit: Option<usize>,
+        /// Row offset for paged playlist listing
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
     },
     /// Show statistical profile of a playlist (~250 tokens, never dumps raw rows)
     Show {
@@ -159,7 +200,7 @@ pub enum Command {
         /// Source ref (`p:37i9`, `liked`, `s:house`)
         source: String,
         /// Unified query filter expression
-        #[arg(long = "where")]
+        #[arg(long = "where", allow_hyphen_values = true)]
         where_expr: Option<String>,
         /// Maximum preview rows emitted on stdout (never truncates `--save-as` set!)
         #[arg(long, default_value_t = 50)]
@@ -179,7 +220,7 @@ pub enum Command {
         /// Source ref (`p:37i9`, `liked`, `s:name`)
         source: String,
         /// Unified query filter expression
-        #[arg(long = "where")]
+        #[arg(long = "where", allow_hyphen_values = true)]
         where_expr: Option<String>,
         /// Truncate actual selection membership to N occurrences
         #[arg(long)]
@@ -194,6 +235,7 @@ pub enum Command {
     /// Two-tier hybrid search (FTS5 BM25 + 256-dim vector Reciprocal Rank Fusion)
     Find {
         /// Query string (supports structured predicates + free text)
+        #[arg(allow_hyphen_values = true)]
         query: String,
         /// Retrieval mode: lexical|hybrid|semantic
         #[arg(long, default_value = "hybrid")]
@@ -205,6 +247,7 @@ pub enum Command {
     /// Build a deterministic, token-budgeted extractive evidence bundle
     Pack {
         /// Query string
+        #[arg(allow_hyphen_values = true)]
         query: String,
         /// Retrieval mode: lexical|hybrid|semantic
         #[arg(long, default_value = "hybrid")]
@@ -225,9 +268,9 @@ pub enum Command {
         #[arg(long, default_value_t = 10)]
         min_items: usize,
     },
-    /// Partition a potpourri playlist or set into ~60-token Cluster Cards + boundary items
+    /// Partition a potpourri playlist, set, or saved cluster run into ~60-token Cluster Cards + boundary items
     Cluster {
-        /// Source playlist, `liked`, or `s:<name>`
+        /// Source playlist, `liked`, `s:<name>`, or saved cluster run `c:<run>` / `c:<run>.<group>`
         source: String,
         /// Target cluster count (auto if omitted)
         #[arg(long)]
@@ -238,10 +281,16 @@ pub enum Command {
         /// Emit top N ambiguous boundary occurrences for active-learning labeling
         #[arg(long)]
         ask_boundary: Option<usize>,
+        /// Override occurrence cluster assignment (`<occ>=<group>`, e.g. `v1/4=2`; repeatable)
+        #[arg(long = "assign")]
+        assign: Vec<String>,
+        /// Override cluster group label (`<group>=<name>`, e.g. `1=French House`; repeatable)
+        #[arg(long = "label")]
+        label: Vec<String>,
     },
     /// Compile a two-phase Audition-Before-Retirement split Plan (`source_removals = 0`)
     Split {
-        /// Source playlist, `liked`, or `s:<name>`
+        /// Source playlist, `liked`, `s:<name>`, or saved cluster run `c:<run>`
         source: String,
         /// Target cluster count
         #[arg(long)]
@@ -252,6 +301,65 @@ pub enum Command {
         /// Name prefix for newly created private destination playlists
         #[arg(long, default_value = "[Split]")]
         prefix: String,
+        /// Emit full step URI/move arrays without compact truncation
+        #[arg(long)]
+        full: bool,
+    },
+    /// Compile a Plan to create a new playlist, optionally populated from a source ref
+    Create {
+        /// Name for the newly created playlist
+        name: String,
+        /// Optional source ref (`p:37i9`, `liked`, `s:<name>`, `c:<run>.<group>`)
+        #[arg(long)]
+        from: Option<String>,
+        /// Optional description for the new playlist
+        #[arg(long)]
+        description: Option<String>,
+        /// Create as a public playlist (default: private)
+        #[arg(long)]
+        public: bool,
+        /// Emit full step URI arrays without compact truncation
+        #[arg(long)]
+        full: bool,
+    },
+    /// Compile an additive Plan to append tracks/episodes from a source into an existing playlist
+    Add {
+        /// Source ref (`p:37i9`, `liked`, `s:<name>`, `c:<run>.<group>`)
+        source: String,
+        /// Destination playlist ref
+        #[arg(long)]
+        to: String,
+        /// Emit full step URI arrays without compact truncation
+        #[arg(long)]
+        full: bool,
+    },
+    /// Compile a zero-orphan Plan to move occurrences from one playlist to another
+    Move {
+        /// Occurrence IDs to move (`v1/2`, ...)
+        #[arg(required = true)]
+        occurrences: Vec<String>,
+        /// Source playlist ref
+        #[arg(long)]
+        from: String,
+        /// Destination playlist ref
+        #[arg(long)]
+        to: String,
+        /// Emit full step URI arrays without compact truncation
+        #[arg(long)]
+        full: bool,
+    },
+    /// Compile a Plan to update a playlist's name, description, and/or public visibility
+    Rename {
+        /// Target playlist ref
+        playlist: String,
+        /// New playlist name
+        name: Option<String>,
+        /// New playlist description
+        #[arg(long)]
+        description: Option<String>,
+        /// New public visibility (`true` or `false`)
+        #[arg(long)]
+        public: Option<bool>,
     },
     /// Compile an occurrence-safe deduplication Plan (`uri|isrc|fuzzy` × `first|last|oldest`)
     Dedupe {
@@ -266,6 +374,9 @@ pub enum Command {
         /// Orphan track policy: forbid|liked|allow
         #[arg(long, default_value = "forbid")]
         orphans: String,
+        /// Emit full step URI/item arrays without compact truncation
+        #[arg(long)]
+        full: bool,
     },
     /// Compile an occurrence-accurate removal Plan (`[A,B,A]` duplicate-safe + orphan guard)
     Rm {
@@ -278,6 +389,9 @@ pub enum Command {
         /// Orphan track policy: forbid|liked|allow
         #[arg(long, default_value = "forbid")]
         orphans: String,
+        /// Emit full step URI/item arrays without compact truncation
+        #[arg(long)]
+        full: bool,
     },
     /// Compile a minimal Longest Increasing Subsequence (LIS) range-move sort Plan
     Sort {
@@ -286,6 +400,9 @@ pub enum Command {
         /// Sort key: bpm|year|title|artist|added|arc
         #[arg(long, default_value = "bpm")]
         by: String,
+        /// Emit full step move arrays without compact truncation
+        #[arg(long)]
+        full: bool,
     },
     /// Compile a Plan that unfollows playlists; tracks found nowhere else are guarded across
     /// the whole set (`run undo` re-follows them)
@@ -296,6 +413,9 @@ pub enum Command {
         /// Orphan track policy: forbid|liked|allow
         #[arg(long, default_value = "forbid")]
         orphans: String,
+        /// Emit full step URI arrays without compact truncation
+        #[arg(long)]
+        full: bool,
     },
     /// Inspect, verify, and execute compiled mutation Plans
     Plan {
@@ -343,8 +463,13 @@ pub enum Command {
 pub enum PlanCmd {
     /// List stored plans
     Ls,
-    /// Show full compiled steps and conservation accounting for a plan
-    Show { plan_id: String },
+    /// Show compiled steps and conservation accounting for a plan
+    Show {
+        plan_id: String,
+        /// Emit full step URI/move/item arrays without compact truncation
+        #[arg(long)]
+        full: bool,
+    },
     /// Verify plan digest and preconditions
     Check {
         plan_id: String,
@@ -427,7 +552,7 @@ where
 
     let (normalized, warnings) = match normalize_args(&collected, strict_requested) {
         Ok(pair) => pair,
-        Err(err) => return format_error(&err, fmt_hint),
+        Err(err) => return format_error(&err, fmt_hint, &[]),
     };
 
     let cli = match Cli::try_parse_from(&normalized) {
@@ -443,21 +568,26 @@ where
                     exit_code: 0,
                 };
             }
-            let sp_err =
+            let sp_err = if let Some(cmd) = detect_top_subcommand(&normalized) {
+                SpotiError::new(ErrorCode::EBadArg, clap_err.to_string().trim().to_owned())
+                    .with_fix(format!("spoticli {cmd} --help"))
+                    .with_examples(examples_for_command(cmd))
+            } else {
                 SpotiError::new(ErrorCode::EBadArg, clap_err.to_string().trim().to_owned())
                     .with_fix("spoticli robot-docs commands")
                     .with_examples(vec![
                         "spoticli triage".to_owned(),
                         "spoticli select p:37i9 --where \"bpm:120..132\" --save-as s:house"
                             .to_owned(),
-                    ]);
-            return format_error(&sp_err, fmt_hint);
+                    ])
+            };
+            return format_error(&sp_err, fmt_hint, &warnings);
         }
     };
 
     let format = match resolve_cli_format(&cli) {
         Ok(f) => f,
-        Err(err) => return format_error(&err, fmt_hint),
+        Err(err) => return format_error(&err, fmt_hint, &warnings),
     };
 
     let stderr_notes = if warnings.is_empty() {
@@ -472,13 +602,7 @@ where
             stderr: stderr_notes,
             exit_code: 0,
         },
-        Err(err) => {
-            let mut out = format_error(&err, format);
-            if !stderr_notes.is_empty() {
-                out.stderr = format!("{stderr_notes}{}", out.stderr);
-            }
-            out
-        }
+        Err(err) => format_error(&err, format, &warnings),
     }
 }
 
@@ -517,18 +641,195 @@ fn resolve_cli_format(cli: &Cli) -> Result<OutputFormat> {
     OutputFormat::parse_str(&cli.robot_format)
 }
 
+fn canonical_top_alias(tok: &str) -> Option<&'static str> {
+    match tok {
+        "status" | "state" => Some("triage"),
+        "list" | "playlists" => Some("ls"),
+        "profile" => Some("show"),
+        "tracks" => Some("items"),
+        "search" => Some("find"),
+        "dedup" => Some("dedupe"),
+        "remove" | "delete" | "del" => Some("rm"),
+        "docs" => Some("robot-docs"),
+        "new" => Some("create"),
+        "copy" | "cp" | "append" | "merge" => Some("add"),
+        "mv" => Some("move"),
+        "edit" => Some("rename"),
+        _ => None,
+    }
+}
+
+fn detect_top_subcommand(args: &[String]) -> Option<&'static str> {
+    let mut i = 1usize;
+    while i < args.len() {
+        let tok = &args[i];
+        if tok == "--" {
+            break;
+        }
+        if matches!(
+            tok.as_str(),
+            "--db" | "--robot-format" | "--format" | "--auth-file"
+        ) {
+            i += 2;
+            continue;
+        }
+        if tok.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        return KNOWN_TOP_SUBCOMMANDS
+            .iter()
+            .copied()
+            .find(|&c| c == tok.as_str());
+    }
+    None
+}
+
+fn examples_for_command(cmd: &str) -> Vec<String> {
+    match cmd {
+        "triage" => vec!["spoticli triage".to_owned()],
+        "sync" => vec![
+            "spoticli sync".to_owned(),
+            "spoticli sync --full".to_owned(),
+        ],
+        "enrich" => vec![
+            "spoticli enrich".to_owned(),
+            "spoticli enrich --skip-genres".to_owned(),
+        ],
+        "ls" => vec![
+            "spoticli ls".to_owned(),
+            "spoticli ls --tree".to_owned(),
+            "spoticli ls --where \"owned:true items:>20\" --limit 25".to_owned(),
+        ],
+        "show" => vec![
+            "spoticli show p:37i9".to_owned(),
+            "spoticli show \"Road Trip\"".to_owned(),
+        ],
+        "items" => vec![
+            "spoticli items p:37i9 --limit 20".to_owned(),
+            "spoticli items liked --where \"bpm:120..130\" --save-as s:house".to_owned(),
+        ],
+        "select" => vec![
+            "spoticli select p:37i9 --where \"bpm:120..132\" --save-as s:house".to_owned(),
+            "spoticli select liked --where \"tag:jazz\" --take 50 --save-as s:jazz50".to_owned(),
+        ],
+        "find" => vec![
+            "spoticli find \"french house\"".to_owned(),
+            "spoticli find \"bpm:120..130 club\" --mode hybrid --limit 25".to_owned(),
+        ],
+        "pack" => vec!["spoticli pack \"late night trip-hop\" --max-tokens 1200".to_owned()],
+        "audit" => vec![
+            "spoticli audit dead".to_owned(),
+            "spoticli audit potpourri --min-items 20".to_owned(),
+        ],
+        "cluster" => vec![
+            "spoticli cluster p:37i9 --k 4 --ask-boundary 10".to_owned(),
+            "spoticli cluster c:1 --assign v1/4=2 --label \"1=French House\"".to_owned(),
+        ],
+        "split" => vec![
+            "spoticli split p:37i9 --k 3 --prefix \"[Split]\"".to_owned(),
+            "spoticli split c:1 --prefix \"[Club]\"".to_owned(),
+        ],
+        "create" => vec![
+            "spoticli create \"Late Night\" --from s:house".to_owned(),
+            "spoticli create \"French House\" --from c:1.1 --description \"Split cluster\""
+                .to_owned(),
+        ],
+        "add" => vec![
+            "spoticli add s:house --to p:37i9".to_owned(),
+            "spoticli add c:1.2 --to \"Club Mix\"".to_owned(),
+        ],
+        "move" => vec!["spoticli move v1/2 v1/5 --from p:37i9 --to p:9xQa".to_owned()],
+        "rename" => vec![
+            "spoticli rename p:37i9 \"New Name\"".to_owned(),
+            "spoticli rename p:37i9 --description \"Curated club tracks\" --public false"
+                .to_owned(),
+        ],
+        "dedupe" => vec![
+            "spoticli dedupe p:37i9 --by uri --keep first".to_owned(),
+            "spoticli dedupe p:37i9 --by isrc --keep oldest --orphans liked".to_owned(),
+        ],
+        "rm" => vec![
+            "spoticli rm v1/2 --from p:37i9".to_owned(),
+            "spoticli rm v1/3 --from p:37i9 --orphans liked".to_owned(),
+        ],
+        "sort" => vec![
+            "spoticli sort p:37i9 --by bpm".to_owned(),
+            "spoticli sort p:37i9 --by arc".to_owned(),
+        ],
+        "unfollow" => vec![
+            "spoticli unfollow p:9xQa".to_owned(),
+            "spoticli unfollow p:9xQa p:5Kz2 --orphans liked".to_owned(),
+        ],
+        "plan" => vec![
+            "spoticli plan ls".to_owned(),
+            "spoticli plan show p_0001".to_owned(),
+            "spoticli plan apply p_0001 --expect b3_0123456789abcdef".to_owned(),
+        ],
+        "run" => vec![
+            "spoticli run ls".to_owned(),
+            "spoticli run show r_0001".to_owned(),
+            "spoticli run resume r_0001".to_owned(),
+            "spoticli run undo r_0001".to_owned(),
+        ],
+        "history" => vec!["spoticli history import Streaming_History_Audio_2025.json".to_owned()],
+        "export" => vec!["spoticli export --dir ./spotify-backup".to_owned()],
+        "auth" => vec![
+            "spoticli auth status".to_owned(),
+            "spoticli auth login --client-id <your-client-id>".to_owned(),
+        ],
+        "doctor" => vec!["spoticli doctor".to_owned()],
+        "capabilities" => vec!["spoticli capabilities".to_owned()],
+        "introspect" => vec![
+            "spoticli introspect".to_owned(),
+            "spoticli introspect sort".to_owned(),
+        ],
+        "robot-docs" => vec![
+            "spoticli robot-docs guide".to_owned(),
+            "spoticli robot-docs commands".to_owned(),
+        ],
+        _ => vec![
+            "spoticli triage".to_owned(),
+            "spoticli robot-docs commands".to_owned(),
+        ],
+    }
+}
+
 fn normalize_args(raw: &[String], strict: bool) -> Result<(Vec<String>, Vec<String>)> {
     let mut out = Vec::with_capacity(raw.len());
     let mut warnings = Vec::new();
     out.push(raw[0].clone());
 
     let mut i = 1usize;
-    let mut sub_rewritten = false;
+    let mut active_top: Option<&'static str> = None;
+    let mut nested_seen = false;
+    let mut after_double_dash = false;
 
     while i < raw.len() {
         let tok = &raw[i];
-        if !sub_rewritten && !tok.starts_with('-') {
-            sub_rewritten = true;
+        if after_double_dash {
+            out.push(tok.clone());
+            i += 1;
+            continue;
+        }
+        if tok == "--" {
+            after_double_dash = true;
+            out.push(tok.clone());
+            i += 1;
+            continue;
+        }
+        if matches!(
+            tok.as_str(),
+            "--db" | "--robot-format" | "--format" | "--auth-file"
+        ) && i + 1 < raw.len()
+        {
+            out.push(tok.clone());
+            out.push(raw[i + 1].clone());
+            i += 2;
+            continue;
+        }
+
+        if active_top.is_none() && !tok.starts_with('-') {
             if matches!(tok.as_str(), "playlist" | "playlists" | "pl")
                 && let Some(next_verb) = raw.get(i + 1)
                 && !strict
@@ -539,6 +840,14 @@ fn normalize_args(raw: &[String], strict: bool) -> Result<(Vec<String>, Vec<Stri
                     "items" | "tracks" => Some("items"),
                     "sort" => Some("sort"),
                     "dedup" | "dedupe" => Some("dedupe"),
+                    "unfollow" => Some("unfollow"),
+                    "create" | "new" => Some("create"),
+                    "add" | "copy" | "append" | "merge" => Some("add"),
+                    "move" | "mv" => Some("move"),
+                    "rename" | "edit" => Some("rename"),
+                    "split" => Some("split"),
+                    "cluster" => Some("cluster"),
+                    "rm" | "remove" | "delete" => Some("rm"),
                     _ => None,
                 };
                 if let Some(canon) = mapped {
@@ -546,34 +855,26 @@ fn normalize_args(raw: &[String], strict: bool) -> Result<(Vec<String>, Vec<Stri
                         "W_NORMALIZED: `{tok} {next_verb}` -> `{canon}` (use `spoticli {canon}` directly)"
                     ));
                     out.push(canon.to_owned());
+                    active_top = Some(canon);
                     i += 2;
                     continue;
                 }
             }
 
-            if KNOWN_TOP_SUBCOMMANDS.contains(&tok.as_str()) {
+            if let Some(&canon) = KNOWN_TOP_SUBCOMMANDS.iter().find(|&&c| c == tok.as_str()) {
                 out.push(tok.clone());
+                active_top = Some(canon);
                 i += 1;
                 continue;
             }
 
             if !strict {
-                let alias = match tok.as_str() {
-                    "status" | "state" => Some("triage"),
-                    "list" | "playlists" => Some("ls"),
-                    "profile" => Some("show"),
-                    "tracks" => Some("items"),
-                    "search" => Some("find"),
-                    "dedup" => Some("dedupe"),
-                    "remove" | "delete" | "del" => Some("rm"),
-                    "docs" => Some("robot-docs"),
-                    _ => None,
-                };
-                if let Some(canon) = alias {
+                if let Some(canon) = canonical_top_alias(tok) {
                     warnings.push(format!(
                         "W_NORMALIZED: `{tok}` -> `{canon}` (canonical command: `spoticli {canon}`)"
                     ));
                     out.push(canon.to_owned());
+                    active_top = Some(canon);
                     i += 1;
                     continue;
                 }
@@ -596,6 +897,7 @@ fn normalize_args(raw: &[String], strict: bool) -> Result<(Vec<String>, Vec<Stri
                         "W_NORMALIZED: typo `{tok}` -> `{canon}` (read-only intent unambiguous)"
                     ));
                     out.push(canon.to_owned());
+                    active_top = Some(canon);
                     i += 1;
                     continue;
                 }
@@ -606,23 +908,109 @@ fn normalize_args(raw: &[String], strict: bool) -> Result<(Vec<String>, Vec<Stri
                 .map(|c| (strsim::damerau_levenshtein(tok, c), *c))
                 .collect();
             suggestions.sort_by_key(|(d, _)| *d);
-            let best = suggestions[0].1;
-            return Err(SpotiError::new(
-                ErrorCode::EUnknownCmd,
-                format!("unknown command `{tok}`"),
-            )
-            .with_fix(format!("spoticli {best}"))
-            .with_examples(vec![
-                format!("spoticli {best}"),
-                "spoticli robot-docs commands".to_owned(),
-            ]));
+            let (best_dist, best) = suggestions[0];
+            let err = SpotiError::new(ErrorCode::EUnknownCmd, format!("unknown command `{tok}`"));
+            return Err(if best_dist <= 3 {
+                err.with_fix(format!("spoticli {best}")).with_examples(vec![
+                    format!("spoticli {best}"),
+                    "spoticli robot-docs commands".to_owned(),
+                ])
+            } else {
+                err.with_fix("spoticli robot-docs commands")
+                    .with_examples(vec![
+                        "spoticli triage".to_owned(),
+                        "spoticli robot-docs commands".to_owned(),
+                    ])
+            });
         }
 
-        if (tok == "--db" || tok == "--robot-format" || tok == "--format") && i + 1 < raw.len() {
-            out.push(tok.clone());
-            out.push(raw[i + 1].clone());
-            i += 2;
-            continue;
+        if let Some(top) = active_top
+            && !strict
+        {
+            if !nested_seen
+                && !tok.starts_with('-')
+                && matches!(top, "plan" | "run" | "auth" | "history")
+            {
+                nested_seen = true;
+                let nested = match (top, tok.as_str()) {
+                    ("plan" | "run", "list" | "lst") => Some("ls"),
+                    ("plan" | "run", "inspect" | "view") => Some("show"),
+                    ("plan", "verify") => Some("check"),
+                    ("plan", "exec" | "execute" | "run") => Some("apply"),
+                    ("run", "continue") => Some("resume"),
+                    ("run", "revert" | "rollback") => Some("undo"),
+                    ("auth", "whoami" | "info") => Some("status"),
+                    ("auth", "signin") => Some("login"),
+                    ("history", "load") => Some("import"),
+                    _ => None,
+                };
+                if let Some(canon) = nested {
+                    warnings.push(format!(
+                        "W_NORMALIZED: `{top} {tok}` -> `{top} {canon}` (canonical command: `spoticli {top} {canon}`)"
+                    ));
+                    out.push(canon.to_owned());
+                    i += 1;
+                    continue;
+                }
+            }
+
+            match (top, tok.as_str()) {
+                ("audit", "--dead") => {
+                    warnings.push(
+                        "W_NORMALIZED: `audit --dead` -> `audit dead` (pass `dead` positionally)"
+                            .to_owned(),
+                    );
+                    out.push("dead".to_owned());
+                    i += 1;
+                    continue;
+                }
+                ("audit", "--potpourri") => {
+                    warnings.push(
+                        "W_NORMALIZED: `audit --potpourri` -> `audit potpourri` (pass `potpourri` positionally)"
+                            .to_owned(),
+                    );
+                    out.push("potpourri".to_owned());
+                    i += 1;
+                    continue;
+                }
+                ("sort", "--order") => {
+                    warnings.push(
+                        "W_NORMALIZED: `sort --order` -> `sort --by` (canonical flag: `--by`)"
+                            .to_owned(),
+                    );
+                    out.push("--by".to_owned());
+                    i += 1;
+                    continue;
+                }
+                ("sort", s) if s.starts_with("--order=") => {
+                    let val = &s["--order=".len()..];
+                    warnings.push(
+                        "W_NORMALIZED: `sort --order=...` -> `sort --by=...` (canonical flag: `--by`)"
+                            .to_owned(),
+                    );
+                    out.push(format!("--by={val}"));
+                    i += 1;
+                    continue;
+                }
+                ("ls" | "items" | "select", "--filter") => {
+                    warnings.push(format!(
+                        "W_NORMALIZED: `{top} --filter` -> `{top} --where` (canonical flag: `--where`)"
+                    ));
+                    out.push("--where".to_owned());
+                    i += 1;
+                    continue;
+                }
+                ("ls" | "items" | "select", s) if s.starts_with("--filter=") => {
+                    let val = &s["--filter=".len()..];
+                    warnings.push(format!(
+                        "W_NORMALIZED: `{top} --filter=...` -> `{top} --where=...` (canonical flag: `--where`)"
+                    ));
+                    out.push(format!("--where={val}"));
+                    i += 1;
+                    continue;
+                }
+                _ => {}
+            }
         }
 
         out.push(tok.clone());
@@ -755,18 +1143,30 @@ impl RemotePort for SpotifyRemotePort {
             .await
     }
 
+    async fn update_playlist_details(
+        &mut self,
+        playlist_id: &str,
+        name: Option<&str>,
+        description: Option<&str>,
+        public: Option<bool>,
+    ) -> Result<()> {
+        self.client
+            .update_playlist_details(playlist_id, name, description, public)
+            .await
+    }
+
     async fn fetch_playlist_state(
         &mut self,
         playlist_id: &str,
-    ) -> Result<(Option<String>, Vec<String>)> {
+    ) -> Result<(Option<String>, Vec<Option<String>>)> {
         match self.client.fetch_playlist_items(playlist_id).await? {
             RemotePlaylistItemsOutcome::Restricted => Err(SpotiError::new(
                 ErrorCode::ERestrictedSource,
                 format!("playlist `{playlist_id}` is restricted (HTTP 403)"),
             )),
             RemotePlaylistItemsOutcome::Hydrated { snapshot_id, items } => {
-                let uris = items.into_iter().filter_map(|i| i.uri).collect();
-                Ok((snapshot_id, uris))
+                let slots = items.into_iter().map(|i| i.uri).collect();
+                Ok((snapshot_id, slots))
             }
         }
     }
@@ -826,8 +1226,18 @@ impl RemotePort for SpotifyRemotePort {
         Ok(())
     }
 
+    async fn unfollow_uris(&mut self, uris: &[String]) -> Result<()> {
+        let _ = self.client.remove_library_uris(uris).await?;
+        Ok(())
+    }
+
     async fn follow_uri(&mut self, uri: &str) -> Result<()> {
         let _ = self.client.save_library_uris(&[uri.to_owned()]).await?;
+        Ok(())
+    }
+
+    async fn follow_uris(&mut self, uris: &[String]) -> Result<()> {
+        let _ = self.client.save_library_uris(uris).await?;
         Ok(())
     }
 }
@@ -859,11 +1269,8 @@ fn forget_unfollowed(store: &mut Store, plan: &CompiledPlan, run: &RunRecord) ->
         .iter()
         .enumerate()
         .filter_map(|(idx, step)| match step {
-            spoticli_tx::PlanStep::UnfollowPlaylist { playlist_id, .. }
-                if matches!(
-                    run.step_states.get(idx),
-                    Some(spoticli_tx::StepState::Confirmed { .. })
-                ) =>
+            PlanStep::UnfollowPlaylist { playlist_id, .. }
+                if matches!(run.step_states.get(idx), Some(StepState::Confirmed { .. })) =>
             {
                 run.resolved_refs
                     .get(playlist_id)
@@ -876,6 +1283,194 @@ fn forget_unfollowed(store: &mut Store, plan: &CompiledPlan, run: &RunRecord) ->
     if !gone.is_empty() {
         store.forget_playlists(&gone)?;
     }
+    Ok(())
+}
+
+struct LocalDetailUpdate {
+    playlist_id: String,
+    name: Option<String>,
+    description: Option<String>,
+    public: Option<bool>,
+}
+
+/// Refreshes local mirror rows affected by confirmed steps in `run`.
+/// Local `SQLite` updates are applied directly; remote item re-fetches are best-effort so a
+/// transient HTTP error after an already-completed mutation emits a warning rather than failing.
+async fn refresh_mirror_after_run(
+    store: &mut Store,
+    client: &SpotifyClient,
+    my_user: Option<&str>,
+    plan: &CompiledPlan,
+    run: &RunRecord,
+    warnings: &mut Vec<String>,
+) -> Result<()> {
+    forget_unfollowed(store, plan, run)?;
+
+    let observed_at = utc_now_iso();
+    let mut unfollowed_ids: HashSet<String> = HashSet::new();
+    let mut created_playlists: Vec<(String, String)> = Vec::new();
+    let mut detail_updates: Vec<LocalDetailUpdate> = Vec::new();
+    let mut mutated_playlists: Vec<String> = Vec::new();
+    let mut mutated_seen: HashSet<String> = HashSet::new();
+
+    let mut mark_mutated = |pid: String| {
+        if mutated_seen.insert(pid.clone()) {
+            mutated_playlists.push(pid);
+        }
+    };
+
+    for (idx, step) in plan.steps.iter().enumerate() {
+        if !matches!(run.step_states.get(idx), Some(StepState::Confirmed { .. })) {
+            continue;
+        }
+        match step {
+            PlanStep::SaveToLiked { uris, .. } => {
+                let _ = store.record_saved_liked_uris(uris, &observed_at)?;
+            }
+            PlanStep::CreatePrivatePlaylist { temp_ref, name, .. } => {
+                if let Some(pid) = run.resolved_refs.get(temp_ref) {
+                    created_playlists.push((pid.clone(), name.clone()));
+                    mark_mutated(pid.clone());
+                }
+            }
+            PlanStep::UpdatePlaylistDetails {
+                playlist_id,
+                name,
+                description,
+                public,
+                ..
+            } => {
+                let pid = run
+                    .resolved_refs
+                    .get(playlist_id)
+                    .cloned()
+                    .unwrap_or_else(|| playlist_id.clone());
+                detail_updates.push(LocalDetailUpdate {
+                    playlist_id: pid,
+                    name: name.clone(),
+                    description: description.clone(),
+                    public: *public,
+                });
+            }
+            PlanStep::DeleteUriFromPlaylist { playlist_id, .. }
+            | PlanStep::ReinsertSurvivedDuplicates { playlist_id, .. }
+            | PlanStep::LisRangeReorder { playlist_id, .. }
+            | PlanStep::AppendItemsToPlaylist { playlist_id, .. } => {
+                let pid = run
+                    .resolved_refs
+                    .get(playlist_id)
+                    .cloned()
+                    .unwrap_or_else(|| playlist_id.clone());
+                mark_mutated(pid);
+            }
+            PlanStep::AddItemsAndVerify { target, .. } => {
+                let pid = run
+                    .resolved_refs
+                    .get(target)
+                    .cloned()
+                    .unwrap_or_else(|| target.clone());
+                mark_mutated(pid);
+            }
+            PlanStep::UnfollowPlaylist { playlist_id, .. } => {
+                let pid = run
+                    .resolved_refs
+                    .get(playlist_id)
+                    .cloned()
+                    .unwrap_or_else(|| playlist_id.clone());
+                unfollowed_ids.insert(pid);
+            }
+            PlanStep::FollowPlaylist { .. } => {}
+        }
+    }
+
+    if !created_playlists.is_empty() {
+        let existing_ids: HashSet<String> =
+            store.list_playlists()?.into_iter().map(|p| p.id).collect();
+        let mut resolved_user: Option<String> = my_user.map(str::to_owned);
+        for (pid, name) in created_playlists {
+            if unfollowed_ids.contains(&pid) || existing_ids.contains(&pid) {
+                continue;
+            }
+            let owner_id = if let Some(ref user) = resolved_user {
+                user.clone()
+            } else {
+                let fetched = client
+                    .current_user()
+                    .await
+                    .map_or_else(|_| "me".to_owned(), |u| u.id);
+                resolved_user = Some(fetched.clone());
+                fetched
+            };
+            store.upsert_playlist_meta(&PlaylistRecord {
+                id: pid,
+                short_ref: String::new(),
+                name,
+                description: String::new(),
+                owner_id,
+                owned_by_me: true,
+                collaborative: false,
+                public: Some(false),
+                snapshot_id: None,
+                coverage: Coverage::Unobserved,
+                item_count: Some(0),
+                latest_view_id: None,
+                last_added_at: None,
+            })?;
+        }
+    }
+
+    for upd in detail_updates {
+        if unfollowed_ids.contains(&upd.playlist_id) {
+            continue;
+        }
+        store.update_playlist_details_local(
+            &upd.playlist_id,
+            upd.name.as_deref(),
+            upd.description.as_deref(),
+            upd.public,
+        )?;
+    }
+
+    for pid in mutated_playlists {
+        if unfollowed_ids.contains(&pid) {
+            continue;
+        }
+        match client.fetch_playlist_items(&pid).await {
+            Ok(RemotePlaylistItemsOutcome::Hydrated { snapshot_id, items }) => {
+                let links = artist_links(&items);
+                let ingest: Vec<IngestItem> = items.into_iter().map(remote_to_ingest).collect();
+                if let Err(err) = store.ingest_playlist_view(
+                    &pid,
+                    snapshot_id.as_deref(),
+                    Coverage::Complete,
+                    &observed_at,
+                    &ingest,
+                ) {
+                    warnings.push(format!(
+                        "mirror refresh failed for `{pid}` ({}); run `spoticli sync`",
+                        err.message
+                    ));
+                } else if let Err(err) = store.record_track_artists(&links) {
+                    warnings.push(format!(
+                        "mirror artist refresh failed for `{pid}` ({}); run `spoticli sync`",
+                        err.message
+                    ));
+                }
+            }
+            Ok(RemotePlaylistItemsOutcome::Restricted) => {
+                warnings.push(format!(
+                    "mirror refresh skipped for restricted playlist `{pid}`; run `spoticli sync`"
+                ));
+            }
+            Err(err) => {
+                warnings.push(format!(
+                    "mirror refresh failed for `{pid}` ({}); run `spoticli sync`",
+                    err.message
+                ));
+            }
+        }
+    }
+
     Ok(())
 }
 
@@ -990,18 +1585,76 @@ fn execute_command(cli: &Cli, format: OutputFormat, warnings: &[String]) -> Resu
             render_value(&env, format)
         }
         Command::Introspect { command } => {
-            let data = serde_json::json!({
-                "filter": command,
-                "commands": KNOWN_TOP_SUBCOMMANDS,
-                "global_flags": ["--db", "--robot-format", "--format", "--json", "--toon", "--strict"],
-                "error_codes": [
-                    "E_BAD_ARG", "E_UNKNOWN_CMD", "E_NOT_FOUND", "E_AMBIGUOUS",
-                    "E_AUTH", "E_SCOPE", "E_PREMIUM_REQUIRED", "E_RATE_LIMITED",
-                    "E_STALE", "E_NOT_ENRICHED", "E_SNAPSHOT_CONFLICT", "E_EXPECT_MISMATCH",
-                    "E_WOULD_ORPHAN", "E_LOCAL_UNREPRESENTABLE", "E_RESTRICTED_SOURCE",
-                    "E_OUTCOME_UNKNOWN", "E_RUN_PARTIAL", "E_VERIFY_FAILED"
-                ]
-            });
+            let mut root = Cli::command();
+            root.build();
+            let data = if let Some(raw) = command {
+                let lower = raw.trim().to_ascii_lowercase();
+                let canon = canonical_top_alias(&lower).unwrap_or(lower.as_str());
+                let Some(sub) = root
+                    .get_subcommands()
+                    .find(|c| c.get_name() == canon && c.get_name() != "help")
+                else {
+                    let mut scored: Vec<(usize, &clap::Command)> = root
+                        .get_subcommands()
+                        .filter(|c| c.get_name() != "help")
+                        .map(|c| (strsim::damerau_levenshtein(canon, c.get_name()), c))
+                        .collect();
+                    scored.sort_by_key(|(d, c)| (*d, c.get_name()));
+                    let candidates: Vec<CandidateMatch> = scored
+                        .iter()
+                        .take(3)
+                        .map(|(_, c)| CandidateMatch {
+                            r#ref: c.get_name().to_owned(),
+                            name: c.get_about().map(ToString::to_string).unwrap_or_default(),
+                            owner: "spoticli".to_owned(),
+                            items: None,
+                        })
+                        .collect();
+                    let best_cmd = scored.first().map_or("triage", |(_, c)| c.get_name());
+                    return Err(SpotiError::new(
+                        ErrorCode::ENotFound,
+                        format!("unknown command `{raw}`"),
+                    )
+                    .with_fix("spoticli introspect")
+                    .with_examples(vec![
+                        format!("spoticli introspect {best_cmd}"),
+                        "spoticli introspect".to_owned(),
+                    ])
+                    .with_candidates(candidates));
+                };
+                serialize_clap_subcommand(sub)
+            } else {
+                let commands: Vec<serde_json::Value> = root
+                    .get_subcommands()
+                    .filter(|c| c.get_name() != "help")
+                    .map(|c| {
+                        serde_json::json!({
+                            "name": c.get_name(),
+                            "about": c.get_about().map(ToString::to_string).unwrap_or_default(),
+                        })
+                    })
+                    .collect();
+                let global_flags: Vec<serde_json::Value> = root
+                    .get_arguments()
+                    .filter(|a| !a.is_hide_set() && a.get_id() != "help" && a.get_id() != "version")
+                    .map(serialize_clap_arg)
+                    .collect();
+                let error_codes: Vec<serde_json::Value> = ALL_ERROR_CODES
+                    .iter()
+                    .map(|ec| {
+                        serde_json::json!({
+                            "code": ec.as_str(),
+                            "exit": ec.exit_code(),
+                            "retryable": ec.retryable(),
+                        })
+                    })
+                    .collect();
+                serde_json::json!({
+                    "commands": commands,
+                    "global_flags": global_flags,
+                    "error_codes": error_codes,
+                })
+            };
             let env = ResponseEnvelope {
                 meta: simple_meta("introspect", started),
                 data,
@@ -1134,6 +1787,7 @@ fn execute_command(cli: &Cli, format: OutputFormat, warnings: &[String]) -> Resu
                 .into_iter()
                 .map(|p| (p.id.clone(), p))
                 .collect();
+            let prev_liked_count = store.triage()?.liked_total;
             let watermark = if *full {
                 None
             } else {
@@ -1146,6 +1800,7 @@ fn execute_command(cli: &Cli, format: OutputFormat, warnings: &[String]) -> Resu
                 playlists_restricted,
                 playlists_forgotten,
                 liked_synced,
+                liked_pruned,
             ) = block_on_async(async {
                 let remote_lists = client.list_user_playlists().await?;
                 let remote_ids: HashSet<String> =
@@ -1232,16 +1887,57 @@ fn execute_command(cli: &Cli, format: OutputFormat, warnings: &[String]) -> Resu
                 }
                 let wm_pair = watermark.as_ref().map(|(t, a)| (t.as_str(), a.as_str()));
                 let liked = client.fetch_liked_tracks(wm_pair).await?;
-                let liked_count = liked.items.len();
-                let liked_links = artist_links(&liked.items);
-                for item in liked.items {
-                    let added = item.added_at.clone().unwrap_or_else(|| observed_at.clone());
-                    let ing = remote_to_ingest(item);
-                    store.upsert_liked(&ing, &added)?;
-                }
-                store.record_track_artists(&liked_links)?;
+                let (liked_count, pruned) = if *full || !liked.hit_watermark {
+                    let count = liked.items.len();
+                    let liked_links = artist_links(&liked.items);
+                    let pairs: Vec<(IngestItem, String)> = liked
+                        .items
+                        .into_iter()
+                        .map(|item| {
+                            let added =
+                                item.added_at.clone().unwrap_or_else(|| observed_at.clone());
+                            (remote_to_ingest(item), added)
+                        })
+                        .collect();
+                    let pruned = store.replace_liked(&pairs)?;
+                    store.record_track_artists(&liked_links)?;
+                    (count, pruned)
+                } else if liked.total < prev_liked_count {
+                    let all_liked = client.fetch_liked_tracks(None).await?;
+                    let count = all_liked.items.len();
+                    let liked_links = artist_links(&all_liked.items);
+                    let all_pairs: Vec<(IngestItem, String)> = all_liked
+                        .items
+                        .into_iter()
+                        .map(|item| {
+                            let added =
+                                item.added_at.clone().unwrap_or_else(|| observed_at.clone());
+                            (remote_to_ingest(item), added)
+                        })
+                        .collect();
+                    let pruned = store.replace_liked(&all_pairs)?;
+                    store.record_track_artists(&liked_links)?;
+                    (count, pruned)
+                } else {
+                    let count = liked.items.len();
+                    let liked_links = artist_links(&liked.items);
+                    for item in liked.items {
+                        let added = item.added_at.clone().unwrap_or_else(|| observed_at.clone());
+                        let ing = remote_to_ingest(item);
+                        store.upsert_liked(&ing, &added)?;
+                    }
+                    store.record_track_artists(&liked_links)?;
+                    (count, 0)
+                };
 
-                Ok::<_, SpotiError>((hydrated, skipped, restricted, forgotten, liked_count))
+                Ok::<_, SpotiError>((
+                    hydrated,
+                    skipped,
+                    restricted,
+                    forgotten,
+                    liked_count,
+                    pruned,
+                ))
             })??;
 
             let env = ResponseEnvelope {
@@ -1253,6 +1949,7 @@ fn execute_command(cli: &Cli, format: OutputFormat, warnings: &[String]) -> Resu
                     "playlists_restricted": playlists_restricted,
                     "playlists_no_longer_followed": playlists_forgotten,
                     "liked_items_fetched": liked_synced,
+                    "liked_items_pruned": liked_pruned,
                 }),
                 warnings: warnings.to_vec(),
                 next_steps: vec![NextStep {
@@ -1399,6 +2096,7 @@ fn execute_command(cli: &Cli, format: OutputFormat, warnings: &[String]) -> Resu
                         tracks_updated += 1;
                     }
                 }
+                store.mark_history_imported(&utc_now_iso())?;
                 let env = ResponseEnvelope {
                     meta: simple_meta("history.imported", started),
                     data: serde_json::json!({
@@ -1469,24 +2167,67 @@ fn execute_command(cli: &Cli, format: OutputFormat, warnings: &[String]) -> Resu
             };
             render_value(&env, format)
         }
-        Command::Ls { tree, where_expr } => {
+        Command::Ls {
+            tree,
+            where_expr,
+            limit,
+            offset,
+        } => {
             let store = open_store(cli)?;
             let mut lists = store.list_playlists()?;
             if let Some(q) = where_expr {
-                let needle = q.to_ascii_lowercase();
-                lists.retain(|p| p.name.to_ascii_lowercase().contains(&needle));
+                let terms = parse_ls_where(q)?;
+                lists.retain(|p| terms.iter().all(|term| term.matches(p)));
+            }
+            let selected_count = lists.len();
+            let paginated = limit.is_some() || *offset > 0;
+            let (shown_lists, next_cursor) = if paginated {
+                let start = (*offset).min(selected_count);
+                let end = match limit {
+                    Some(lim) => start.saturating_add(*lim).min(selected_count),
+                    None => selected_count,
+                };
+                let cursor = (end < selected_count).then(|| format!("off_{end}"));
+                (lists[start..end].to_vec(), cursor)
+            } else {
+                (lists, None)
+            };
+            let mut next_steps = Vec::new();
+            if let Some(cur) = &next_cursor {
+                let next_off = cur.strip_prefix("off_").unwrap_or("0");
+                let lim_flag = limit.map_or_else(String::new, |lim| format!(" --limit {lim}"));
+                next_steps.push(NextStep {
+                    action: "next_page".to_owned(),
+                    cmd: format!("spoticli ls --offset {next_off}{lim_flag}"),
+                    why: format!("view playlists beyond {next_off} of {selected_count}"),
+                });
             }
             if *tree {
-                let grouped = group_virtual_folders(&lists);
+                let grouped = group_virtual_folders(&shown_lists);
+                let meta = if paginated {
+                    EnvelopeMeta {
+                        v: 1,
+                        kind: "ls.tree".to_owned(),
+                        took_ms: started.elapsed().as_millis() as u64,
+                        view: None,
+                        set: None,
+                        coverage: None,
+                        selected: Some(selected_count),
+                        shown: Some(shown_lists.len()),
+                        next_cursor,
+                    }
+                } else {
+                    simple_meta("ls.tree", started)
+                };
                 let env = ResponseEnvelope {
-                    meta: simple_meta("ls.tree", started),
+                    meta,
                     data: grouped,
                     warnings: warnings.to_vec(),
-                    next_steps: Vec::new(),
+                    next_steps,
                 };
                 render_value(&env, format)
             } else {
-                let count = lists.len();
+                let shown_count = shown_lists.len();
                 let env = ResponseEnvelope {
                     meta: EnvelopeMeta {
                         v: 1,
@@ -1495,13 +2236,13 @@ fn execute_command(cli: &Cli, format: OutputFormat, warnings: &[String]) -> Resu
                         view: None,
                         set: None,
                         coverage: None,
-                        selected: Some(count),
-                        shown: Some(count),
-                        next_cursor: None,
+                        selected: Some(selected_count),
+                        shown: Some(shown_count),
+                        next_cursor,
                     },
-                    data: lists,
+                    data: shown_lists,
                     warnings: warnings.to_vec(),
-                    next_steps: Vec::new(),
+                    next_steps,
                 };
                 render_value(&env, format)
             }
@@ -1686,13 +2427,61 @@ fn execute_command(cli: &Cli, format: OutputFormat, warnings: &[String]) -> Resu
             k,
             seeds,
             ask_boundary,
+            assign,
+            label,
         } => {
-            let store = open_store(cli)?;
-            let (_, _, rows) = store.load_source_occurrences(source)?;
-            ensure_enriched(source, &rows)?;
-            let seed_data = load_seed_playlists(&store, seeds.as_deref())?;
-            let run = cluster_occurrences(1, source, &rows, *k, &seed_data);
+            let mut store = open_store(cli)?;
+            let overrides = parse_cluster_assigns(assign)?;
+            let label_overrides = parse_cluster_labels(label)?;
+
+            let (run, rows) = if let RefKind::Cluster {
+                run: existing_id,
+                group: None,
+            } = parse_ref(source).kind
+            {
+                let (orig_source, run_json) = store.load_cluster_run_json(existing_id)?;
+                let mut run: ClusterRun = serde_json::from_str(&run_json).map_err(|err| {
+                    SpotiError::new(
+                        ErrorCode::EInternal,
+                        format!("corrupt cluster run json: {err}"),
+                    )
+                })?;
+                let rows = store.load_cluster_occurrences(existing_id, None)?;
+                if !overrides.is_empty() || !label_overrides.is_empty() {
+                    apply_cluster_overrides(&mut run, &rows, &overrides, &label_overrides)?;
+                    persist_cluster_run(&mut store, existing_id, &orig_source, &run, &rows)?;
+                }
+                (run, rows)
+            } else {
+                let (_, _, rows) = store.load_source_occurrences(source)?;
+                ensure_enriched(source, &rows)?;
+                let seed_data = load_seed_playlists(&store, seeds.as_deref())?;
+                let run_id = store.allocate_cluster_run_id()?;
+                let mut run = cluster_occurrences(run_id, source, &rows, *k, &seed_data);
+                if !overrides.is_empty() || !label_overrides.is_empty() {
+                    apply_cluster_overrides(&mut run, &rows, &overrides, &label_overrides)?;
+                }
+                persist_cluster_run(&mut store, run_id, source, &run, &rows)?;
+                (run, rows)
+            };
+
             let boundary_prompts = ask_boundary.map(|lim| boundary_candidates(&run, &rows, lim));
+            let mut next_steps = Vec::new();
+            if let Some(first_card) = run.clusters.first() {
+                next_steps.push(NextStep {
+                    action: "inspect_cluster".to_owned(),
+                    cmd: format!(
+                        "spoticli items c:{}.{} --limit 10",
+                        run.run_id, first_card.group
+                    ),
+                    why: "preview occurrences assigned to a cluster group".to_owned(),
+                });
+            }
+            next_steps.push(NextStep {
+                action: "compile_split".to_owned(),
+                cmd: format!("spoticli split c:{}", run.run_id),
+                why: "compile a verified Audition-Before-Retirement split plan".to_owned(),
+            });
             let env = ResponseEnvelope {
                 meta: simple_meta("cluster.cards", started),
                 data: serde_json::json!({
@@ -1706,11 +2495,7 @@ fn execute_command(cli: &Cli, format: OutputFormat, warnings: &[String]) -> Resu
                     "clusters": run.clusters,
                 }),
                 warnings: warnings.to_vec(),
-                next_steps: vec![NextStep {
-                    action: "compile_split".to_owned(),
-                    cmd: format!("spoticli split {source}"),
-                    why: "compile a verified Audition-Before-Retirement split plan".to_owned(),
-                }],
+                next_steps,
             };
             render_value(&env, format)
         }
@@ -1719,25 +2504,228 @@ fn execute_command(cli: &Cli, format: OutputFormat, warnings: &[String]) -> Resu
             k,
             seeds,
             prefix,
+            full,
         } => {
             let mut store = open_store(cli)?;
-            let (_, _, rows) = store.load_source_occurrences(source)?;
-            ensure_enriched(source, &rows)?;
-            let seed_data = load_seed_playlists(&store, seeds.as_deref())?;
-            let run = cluster_occurrences(1, source, &rows, *k, &seed_data);
+            let (run, rows) = if let RefKind::Cluster {
+                run: existing_id,
+                group: None,
+            } = parse_ref(source).kind
+            {
+                let (_, run_json) = store.load_cluster_run_json(existing_id)?;
+                let run: ClusterRun = serde_json::from_str(&run_json).map_err(|err| {
+                    SpotiError::new(
+                        ErrorCode::EInternal,
+                        format!("corrupt cluster run json: {err}"),
+                    )
+                })?;
+                let rows = store.load_cluster_occurrences(existing_id, None)?;
+                (run, rows)
+            } else {
+                let (_, _, rows) = store.load_source_occurrences(source)?;
+                ensure_enriched(source, &rows)?;
+                let seed_data = load_seed_playlists(&store, seeds.as_deref())?;
+                let run_id = store.allocate_cluster_run_id()?;
+                let run = cluster_occurrences(run_id, source, &rows, *k, &seed_data);
+                persist_cluster_run(&mut store, run_id, source, &run, &rows)?;
+                (run, rows)
+            };
             let plan = store.compile_and_save_plan(&utc_now_iso(), |plan_id| {
                 encode_compiled_plan(compile_split_plan(plan_id, &run, &rows, prefix))
             })?;
             let plan_id = plan.plan_id.clone();
             let digest = plan.digest.clone();
+            let (data, full_step) = render_plan_data(&plan, *full)?;
+            let mut next_steps = vec![NextStep {
+                action: "apply".to_owned(),
+                cmd: format!("spoticli plan apply {plan_id} --expect {digest}"),
+                why: "execute verified split plan (keeps source intact for audition)".to_owned(),
+            }];
+            if let Some(step) = full_step {
+                next_steps.push(step);
+            }
             let env = ResponseEnvelope {
                 meta: simple_meta("plan.compiled", started),
-                data: plan,
+                data,
+                warnings: warnings.to_vec(),
+                next_steps,
+            };
+            render_value(&env, format)
+        }
+        Command::Create {
+            name,
+            from,
+            description,
+            public,
+            full,
+        } => {
+            let mut store = open_store(cli)?;
+            let rows = match from {
+                Some(src) => store.load_source_occurrences(src)?.2,
+                None => Vec::new(),
+            };
+            let source_label = from.as_deref().unwrap_or("(empty)");
+            let plan = store.compile_and_save_plan(&utc_now_iso(), |plan_id| {
+                encode_compiled_plan(compile_create_playlist_plan(
+                    plan_id,
+                    name,
+                    description.as_deref(),
+                    *public,
+                    source_label,
+                    &rows,
+                )?)
+            })?;
+            let plan_id = plan.plan_id.clone();
+            let digest = plan.digest.clone();
+            let (data, full_step) = render_plan_data(&plan, *full)?;
+            let mut next_steps = vec![NextStep {
+                action: "apply".to_owned(),
+                cmd: format!("spoticli plan apply {plan_id} --expect {digest}"),
+                why: "create the playlist and verify added items".to_owned(),
+            }];
+            if let Some(step) = full_step {
+                next_steps.push(step);
+            }
+            let env = ResponseEnvelope {
+                meta: simple_meta("plan.compiled", started),
+                data,
+                warnings: warnings.to_vec(),
+                next_steps,
+            };
+            render_value(&env, format)
+        }
+        Command::Add { source, to, full } => {
+            let mut store = open_store(cli)?;
+            let target = store.resolve_playlist(to)?;
+            if target.coverage == Coverage::Unobserved {
+                return Err(SpotiError::new(
+                    ErrorCode::EStale,
+                    format!(
+                        "`{}` ({}) was never fully mirrored, so items cannot be safely appended",
+                        target.short_ref, target.name
+                    ),
+                )
+                .with_fix("spoticli sync"));
+            }
+            let target_occs = store.load_playlist_occurrences(&target)?;
+            let (_, _, src_rows) = store.load_source_occurrences(source)?;
+            let plan = store.compile_and_save_plan(&utc_now_iso(), |plan_id| {
+                encode_compiled_plan(compile_add_items_plan(
+                    plan_id,
+                    &target,
+                    target_occs.len(),
+                    source,
+                    &src_rows,
+                )?)
+            })?;
+            let plan_id = plan.plan_id.clone();
+            let digest = plan.digest.clone();
+            let (data, full_step) = render_plan_data(&plan, *full)?;
+            let mut next_steps = vec![NextStep {
+                action: "apply".to_owned(),
+                cmd: format!("spoticli plan apply {plan_id} --expect {digest}"),
+                why: "append items with snapshot guard and readback verification".to_owned(),
+            }];
+            if let Some(step) = full_step {
+                next_steps.push(step);
+            }
+            let env = ResponseEnvelope {
+                meta: simple_meta("plan.compiled", started),
+                data,
+                warnings: warnings.to_vec(),
+                next_steps,
+            };
+            render_value(&env, format)
+        }
+        Command::Move {
+            occurrences,
+            from,
+            to,
+            full,
+        } => {
+            let mut store = open_store(cli)?;
+            let src_pl = store.resolve_playlist(from)?;
+            if src_pl.coverage == Coverage::Unobserved {
+                return Err(SpotiError::new(
+                    ErrorCode::EStale,
+                    format!(
+                        "`{}` ({}) was never fully mirrored, so items cannot be moved",
+                        src_pl.short_ref, src_pl.name
+                    ),
+                )
+                .with_fix("spoticli sync"));
+            }
+            let dst_pl = store.resolve_playlist(to)?;
+            if dst_pl.coverage == Coverage::Unobserved {
+                return Err(SpotiError::new(
+                    ErrorCode::EStale,
+                    format!(
+                        "`{}` ({}) was never fully mirrored, so items cannot be moved into it",
+                        dst_pl.short_ref, dst_pl.name
+                    ),
+                )
+                .with_fix("spoticli sync"));
+            }
+            let src_occs = store.load_playlist_occurrences(&src_pl)?;
+            let dst_occs = store.load_playlist_occurrences(&dst_pl)?;
+            let move_set: HashSet<String> = occurrences.iter().cloned().collect();
+            let plan = store.compile_and_save_plan(&utc_now_iso(), |plan_id| {
+                encode_compiled_plan(compile_move_items_plan(
+                    plan_id,
+                    &src_pl,
+                    &src_occs,
+                    &move_set,
+                    &dst_pl,
+                    dst_occs.len(),
+                )?)
+            })?;
+            let plan_id = plan.plan_id.clone();
+            let digest = plan.digest.clone();
+            let (data, full_step) = render_plan_data(&plan, *full)?;
+            let mut next_steps = vec![NextStep {
+                action: "apply".to_owned(),
+                cmd: format!("spoticli plan apply {plan_id} --expect {digest}"),
+                why: "copy & verify into destination before removing from source".to_owned(),
+            }];
+            if let Some(step) = full_step {
+                next_steps.push(step);
+            }
+            let env = ResponseEnvelope {
+                meta: simple_meta("plan.compiled", started),
+                data,
+                warnings: warnings.to_vec(),
+                next_steps,
+            };
+            render_value(&env, format)
+        }
+        Command::Rename {
+            playlist,
+            name,
+            description,
+            public,
+        } => {
+            let mut store = open_store(cli)?;
+            let pl = store.resolve_playlist(playlist)?;
+            let plan = store.compile_and_save_plan(&utc_now_iso(), |plan_id| {
+                encode_compiled_plan(compile_rename_playlist_plan(
+                    plan_id,
+                    &pl,
+                    name.as_deref(),
+                    description.as_deref(),
+                    *public,
+                )?)
+            })?;
+            let plan_id = plan.plan_id.clone();
+            let digest = plan.digest.clone();
+            let (data, _) = render_plan_data(&plan, false)?;
+            let env = ResponseEnvelope {
+                meta: simple_meta("plan.compiled", started),
+                data,
                 warnings: warnings.to_vec(),
                 next_steps: vec![NextStep {
                     action: "apply".to_owned(),
                     cmd: format!("spoticli plan apply {plan_id} --expect {digest}"),
-                    why: "execute verified split plan (keeps source intact for audition)"
+                    why: "update playlist details (`spoticli run undo <run>` restores them)"
                         .to_owned(),
                 }],
             };
@@ -1748,6 +2736,7 @@ fn execute_command(cli: &Cli, format: OutputFormat, warnings: &[String]) -> Resu
             by,
             keep,
             orphans,
+            full,
         } => {
             let mut store = open_store(cli)?;
             let pl = store.resolve_playlist(playlist)?;
@@ -1769,15 +2758,20 @@ fn execute_command(cli: &Cli, format: OutputFormat, warnings: &[String]) -> Resu
             })?;
             let plan_id = plan.plan_id.clone();
             let digest = plan.digest.clone();
+            let (data, full_step) = render_plan_data(&plan, *full)?;
+            let mut next_steps = vec![NextStep {
+                action: "apply".to_owned(),
+                cmd: format!("spoticli plan apply {plan_id} --expect {digest}"),
+                why: "apply occurrence-safe deduplication plan".to_owned(),
+            }];
+            if let Some(step) = full_step {
+                next_steps.push(step);
+            }
             let env = ResponseEnvelope {
                 meta: simple_meta("plan.compiled", started),
-                data: plan,
+                data,
                 warnings: warnings.to_vec(),
-                next_steps: vec![NextStep {
-                    action: "apply".to_owned(),
-                    cmd: format!("spoticli plan apply {plan_id} --expect {digest}"),
-                    why: "apply occurrence-safe deduplication plan".to_owned(),
-                }],
+                next_steps,
             };
             render_value(&env, format)
         }
@@ -1785,6 +2779,7 @@ fn execute_command(cli: &Cli, format: OutputFormat, warnings: &[String]) -> Resu
             occurrences,
             from,
             orphans,
+            full,
         } => {
             let mut store = open_store(cli)?;
             let pl = store.resolve_playlist(from)?;
@@ -1802,19 +2797,24 @@ fn execute_command(cli: &Cli, format: OutputFormat, warnings: &[String]) -> Resu
             })?;
             let plan_id = plan.plan_id.clone();
             let digest = plan.digest.clone();
+            let (data, full_step) = render_plan_data(&plan, *full)?;
+            let mut next_steps = vec![NextStep {
+                action: "apply".to_owned(),
+                cmd: format!("spoticli plan apply {plan_id} --expect {digest}"),
+                why: "apply occurrence-safe removal plan".to_owned(),
+            }];
+            if let Some(step) = full_step {
+                next_steps.push(step);
+            }
             let env = ResponseEnvelope {
                 meta: simple_meta("plan.compiled", started),
-                data: plan,
+                data,
                 warnings: warnings.to_vec(),
-                next_steps: vec![NextStep {
-                    action: "apply".to_owned(),
-                    cmd: format!("spoticli plan apply {plan_id} --expect {digest}"),
-                    why: "apply occurrence-safe removal plan".to_owned(),
-                }],
+                next_steps,
             };
             render_value(&env, format)
         }
-        Command::Sort { playlist, by } => {
+        Command::Sort { playlist, by, full } => {
             let mut store = open_store(cli)?;
             let pl = store.resolve_playlist(playlist)?;
             let current = store.load_playlist_occurrences(&pl)?;
@@ -1837,21 +2837,31 @@ fn execute_command(cli: &Cli, format: OutputFormat, warnings: &[String]) -> Resu
             })?;
             let plan_id = plan.plan_id.clone();
             let digest = plan.digest.clone();
+            let (data, full_step) = render_plan_data(&plan, *full)?;
+            let mut next_steps = vec![NextStep {
+                action: "apply".to_owned(),
+                cmd: format!("spoticli plan apply {plan_id} --expect {digest}"),
+                why: "execute minimal LIS range-move reorder preserving added_at".to_owned(),
+            }];
+            if let Some(step) = full_step {
+                next_steps.push(step);
+            }
             let env = ResponseEnvelope {
                 meta: simple_meta("plan.compiled", started),
-                data: plan,
+                data,
                 warnings: warnings.to_vec(),
-                next_steps: vec![NextStep {
-                    action: "apply".to_owned(),
-                    cmd: format!("spoticli plan apply {plan_id} --expect {digest}"),
-                    why: "execute minimal LIS range-move reorder preserving added_at".to_owned(),
-                }],
+                next_steps,
             };
             render_value(&env, format)
         }
-        Command::Unfollow { playlists, orphans } => {
+        Command::Unfollow {
+            playlists,
+            orphans,
+            full,
+        } => {
             let mut store = open_store(cli)?;
             let policy = OrphanPolicy::parse_str(orphans)?;
+            let mut extra_warnings = warnings.to_vec();
             let mut targets = Vec::with_capacity(playlists.len());
             for raw in playlists {
                 let pl = store.resolve_playlist(raw)?;
@@ -1865,7 +2875,15 @@ fn execute_command(cli: &Cli, format: OutputFormat, warnings: &[String]) -> Resu
                     )
                     .with_fix("spoticli sync"));
                 }
-                let occs = store.load_playlist_occurrences(&pl)?;
+                let occs = if pl.coverage == Coverage::Restricted {
+                    extra_warnings.push(format!(
+                        "restricted playlist `{}` ({}) items could not be inspected before unfollow",
+                        pl.name, pl.short_ref
+                    ));
+                    Vec::new()
+                } else {
+                    store.load_playlist_occurrences(&pl)?
+                };
                 targets.push((pl, occs));
             }
             let plan = store.compile_and_save_plan(&utc_now_iso(), |plan_id| {
@@ -1873,16 +2891,21 @@ fn execute_command(cli: &Cli, format: OutputFormat, warnings: &[String]) -> Resu
             })?;
             let plan_id = plan.plan_id.clone();
             let digest = plan.digest.clone();
+            let (data, full_step) = render_plan_data(&plan, *full)?;
+            let mut next_steps = vec![NextStep {
+                action: "apply".to_owned(),
+                cmd: format!("spoticli plan apply {plan_id} --expect {digest}"),
+                why: "unfollow the playlists (`spoticli run undo <run>` re-follows them)"
+                    .to_owned(),
+            }];
+            if let Some(step) = full_step {
+                next_steps.push(step);
+            }
             let env = ResponseEnvelope {
                 meta: simple_meta("plan.compiled", started),
-                data: plan,
-                warnings: warnings.to_vec(),
-                next_steps: vec![NextStep {
-                    action: "apply".to_owned(),
-                    cmd: format!("spoticli plan apply {plan_id} --expect {digest}"),
-                    why: "unfollow the playlists (`spoticli run undo <run>` re-follows them)"
-                        .to_owned(),
-                }],
+                data,
+                warnings: extra_warnings,
+                next_steps,
             };
             render_value(&env, format)
         }
@@ -1910,16 +2933,18 @@ fn execute_command(cli: &Cli, format: OutputFormat, warnings: &[String]) -> Resu
                     };
                     render_value(&env, format)
                 }
-                PlanCmd::Show { plan_id } => {
+                PlanCmd::Show { plan_id, full } => {
                     let (_, json_str) = store.load_plan_json(plan_id)?;
                     let plan: CompiledPlan = serde_json::from_str(&json_str).map_err(|err| {
                         SpotiError::new(ErrorCode::EInternal, format!("corrupt plan json: {err}"))
                     })?;
+                    let (data, full_step) = render_plan_data(&plan, *full)?;
+                    let next_steps = full_step.into_iter().collect();
                     let env = ResponseEnvelope {
                         meta: simple_meta("plan.show", started),
-                        data: plan,
+                        data,
                         warnings: warnings.to_vec(),
-                        next_steps: Vec::new(),
+                        next_steps,
                     };
                     render_value(&env, format)
                 }
@@ -1958,7 +2983,16 @@ fn execute_command(cli: &Cli, format: OutputFormat, warnings: &[String]) -> Resu
                     let exec_res =
                         block_on_async(execute_or_resume_plan(&mut run, &plan, &mut port))?;
                     persist_run(&store, &run)?;
-                    forget_unfollowed(&mut store, &plan, &run)?;
+                    let mut out_warnings = warnings.to_vec();
+                    let my_user = port.user_id.clone();
+                    block_on_async(refresh_mirror_after_run(
+                        &mut store,
+                        &port.client,
+                        my_user.as_deref(),
+                        &plan,
+                        &run,
+                        &mut out_warnings,
+                    ))??;
 
                     if let Err(err) = exec_res {
                         return Err(err.with_fix(format!("spoticli run resume {run_id}")));
@@ -1967,7 +3001,7 @@ fn execute_command(cli: &Cli, format: OutputFormat, warnings: &[String]) -> Resu
                     let env = ResponseEnvelope {
                         meta: simple_meta("plan.applied", started),
                         data: run,
-                        warnings: warnings.to_vec(),
+                        warnings: out_warnings,
                         next_steps: vec![NextStep {
                             action: "undo_plan".to_owned(),
                             cmd: format!("spoticli run undo {run_id}"),
@@ -2030,7 +3064,16 @@ fn execute_command(cli: &Cli, format: OutputFormat, warnings: &[String]) -> Resu
                     let exec_res =
                         block_on_async(execute_or_resume_plan(&mut run, &plan, &mut port))?;
                     persist_run(&store, &run)?;
-                    forget_unfollowed(&mut store, &plan, &run)?;
+                    let mut out_warnings = warnings.to_vec();
+                    let my_user = port.user_id.clone();
+                    block_on_async(refresh_mirror_after_run(
+                        &mut store,
+                        &port.client,
+                        my_user.as_deref(),
+                        &plan,
+                        &run,
+                        &mut out_warnings,
+                    ))??;
                     if let Err(err) = exec_res {
                         return Err(err.with_fix(format!("spoticli run resume {run_id}")));
                     }
@@ -2038,7 +3081,7 @@ fn execute_command(cli: &Cli, format: OutputFormat, warnings: &[String]) -> Resu
                     let env = ResponseEnvelope {
                         meta: simple_meta("run.resumed", started),
                         data: run,
-                        warnings: warnings.to_vec(),
+                        warnings: out_warnings,
                         next_steps: Vec::new(),
                     };
                     render_value(&env, format)
@@ -2062,16 +3105,21 @@ fn execute_command(cli: &Cli, format: OutputFormat, warnings: &[String]) -> Resu
                     })?;
                     let undo_id = undo_plan.plan_id.clone();
                     let digest = undo_plan.digest.clone();
+                    let (data, full_step) = render_plan_data(&undo_plan, false)?;
+                    let mut next_steps = vec![NextStep {
+                        action: "apply_undo".to_owned(),
+                        cmd: format!("spoticli plan apply {undo_id} --expect {digest}"),
+                        why: "execute compensating undo plan".to_owned(),
+                    }];
+                    if let Some(step) = full_step {
+                        next_steps.push(step);
+                    }
 
                     let env = ResponseEnvelope {
                         meta: simple_meta("plan.undo_compiled", started),
-                        data: undo_plan,
+                        data,
                         warnings: warnings.to_vec(),
-                        next_steps: vec![NextStep {
-                            action: "apply_undo".to_owned(),
-                            cmd: format!("spoticli plan apply {undo_id} --expect {digest}"),
-                            why: "execute compensating undo plan".to_owned(),
-                        }],
+                        next_steps,
                     };
                     render_value(&env, format)
                 }
@@ -2094,20 +3142,463 @@ fn simple_meta(kind: &str, started: Instant) -> EnvelopeMeta {
     }
 }
 
+fn render_plan_data(
+    plan: &CompiledPlan,
+    full: bool,
+) -> Result<(serde_json::Value, Option<NextStep>)> {
+    let mut val = serde_json::to_value(plan).map_err(|err| {
+        SpotiError::new(
+            ErrorCode::EInternal,
+            format!("plan serialization failed: {err}"),
+        )
+    })?;
+    if full {
+        return Ok((val, None));
+    }
+
+    let mut truncated = false;
+    if let Some(steps) = val
+        .get_mut("steps")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        for step in steps {
+            let Some(obj) = step.as_object_mut() else {
+                continue;
+            };
+            for (field, total_key, trunc_key) in [
+                ("uris", "uris_total", "uris_truncated"),
+                ("moves", "moves_total", "moves_truncated"),
+                ("items", "items_total", "items_truncated"),
+            ] {
+                let total = obj
+                    .get(field)
+                    .and_then(serde_json::Value::as_array)
+                    .map(Vec::len);
+                if let Some(total) = total
+                    && total > PLAN_COMPACT_THRESHOLD
+                {
+                    if let Some(arr) = obj.get_mut(field).and_then(serde_json::Value::as_array_mut)
+                    {
+                        arr.truncate(PLAN_COMPACT_PREVIEW);
+                    }
+                    obj.insert(total_key.to_owned(), serde_json::json!(total));
+                    obj.insert(trunc_key.to_owned(), serde_json::json!(true));
+                    truncated = true;
+                }
+            }
+        }
+    }
+
+    let full_step = truncated.then(|| NextStep {
+        action: "show_full_plan".to_owned(),
+        cmd: format!("spoticli plan show {} --full", plan.plan_id),
+        why: "view full untruncated plan steps".to_owned(),
+    });
+    Ok((val, full_step))
+}
+
+fn persist_cluster_run(
+    store: &mut Store,
+    run_id: u64,
+    source_desc: &str,
+    run: &ClusterRun,
+    rows: &[OccurrenceRow],
+) -> Result<()> {
+    let payload_json = serde_json::to_string(run).map_err(|err| {
+        SpotiError::new(
+            ErrorCode::EInternal,
+            format!("encode cluster run failed: {err}"),
+        )
+    })?;
+    let members: Vec<(usize, &OccurrenceRow)> = rows
+        .iter()
+        .map(|row| (run.assignments.get(&row.occ).copied().unwrap_or(0), row))
+        .collect();
+    store.save_cluster_run(run_id, source_desc, &payload_json, &utc_now_iso(), &members)
+}
+
+fn parse_cluster_assigns(raw: &[String]) -> Result<Vec<(String, usize)>> {
+    let mut out = Vec::with_capacity(raw.len());
+    for entry in raw {
+        let Some((occ, grp_raw)) = entry.split_once('=') else {
+            return Err(SpotiError::new(
+                ErrorCode::EBadArg,
+                format!(
+                    "invalid `--assign` value `{entry}` (expected `<occ>=<group>`, e.g. `v1/4=2`)"
+                ),
+            )
+            .with_fix("spoticli cluster c:1 --assign v1/4=2"));
+        };
+        let occ = occ.trim();
+        let grp = grp_raw.trim().parse::<usize>().map_err(|_| {
+            SpotiError::new(
+                ErrorCode::EBadArg,
+                format!(
+                    "invalid group index in `--assign {entry}` (expected non-negative integer)"
+                ),
+            )
+            .with_fix("spoticli cluster c:1 --assign v1/4=2")
+        })?;
+        if occ.is_empty() {
+            return Err(SpotiError::new(
+                ErrorCode::EBadArg,
+                format!("empty occurrence ID in `--assign {entry}`"),
+            )
+            .with_fix("spoticli cluster c:1 --assign v1/4=2"));
+        }
+        out.push((occ.to_owned(), grp));
+    }
+    Ok(out)
+}
+
+fn parse_cluster_labels(raw: &[String]) -> Result<BTreeMap<usize, String>> {
+    let mut out = BTreeMap::new();
+    for entry in raw {
+        let Some((grp_raw, name_raw)) = entry.split_once('=') else {
+            return Err(SpotiError::new(
+                ErrorCode::EBadArg,
+                format!("invalid `--label` value `{entry}` (expected `<group>=<name>`, e.g. `1=French House`)"),
+            )
+            .with_fix("spoticli cluster c:1 --label \"1=French House\""));
+        };
+        let grp = grp_raw.trim().parse::<usize>().map_err(|_| {
+            SpotiError::new(
+                ErrorCode::EBadArg,
+                format!("invalid group index in `--label {entry}` (expected positive integer)"),
+            )
+            .with_fix("spoticli cluster c:1 --label \"1=French House\"")
+        })?;
+        let name = name_raw.trim();
+        if grp == 0 || name.is_empty() {
+            return Err(SpotiError::new(
+                ErrorCode::EBadArg,
+                format!(
+                    "invalid `--label {entry}` (group must be >= 1 and label must not be empty)"
+                ),
+            )
+            .with_fix("spoticli cluster c:1 --label \"1=French House\""));
+        }
+        out.insert(grp, name.to_owned());
+    }
+    Ok(out)
+}
+
+#[derive(Debug)]
+enum LsItemsMatch {
+    Eq(usize),
+    Gt(usize),
+    Ge(usize),
+    Lt(usize),
+    Le(usize),
+    Range(usize, usize),
+}
+
+impl LsItemsMatch {
+    const fn matches(&self, count: usize) -> bool {
+        match *self {
+            Self::Eq(n) => count == n,
+            Self::Gt(n) => count > n,
+            Self::Ge(n) => count >= n,
+            Self::Lt(n) => count < n,
+            Self::Le(n) => count <= n,
+            Self::Range(low, high) => count >= low && count <= high,
+        }
+    }
+}
+
+#[derive(Debug)]
+enum LsPredicate {
+    Owned(bool),
+    Collab(bool),
+    Public(bool),
+    Coverage(String),
+    Owner(String),
+    Name(String),
+    Items(LsItemsMatch),
+    Text(String),
+}
+
+#[derive(Debug)]
+struct LsTerm {
+    negated: bool,
+    pred: LsPredicate,
+}
+
+impl LsTerm {
+    fn matches(&self, pl: &PlaylistRecord) -> bool {
+        let hit = match &self.pred {
+            LsPredicate::Owned(val) => pl.owned_by_me == *val,
+            LsPredicate::Collab(val) => pl.collaborative == *val,
+            LsPredicate::Public(val) => pl.public == Some(*val),
+            LsPredicate::Coverage(cov) => pl.coverage.as_str() == cov.as_str(),
+            LsPredicate::Owner(sub) => pl.owner_id.to_ascii_lowercase().contains(sub),
+            LsPredicate::Name(sub) => pl.name.to_ascii_lowercase().contains(sub),
+            LsPredicate::Items(matcher) => pl.item_count.is_some_and(|c| matcher.matches(c)),
+            LsPredicate::Text(sub) => {
+                pl.name.to_ascii_lowercase().contains(sub)
+                    || pl.description.to_ascii_lowercase().contains(sub)
+            }
+        };
+        if self.negated { !hit } else { hit }
+    }
+}
+
+fn parse_ls_where(raw: &str) -> Result<Vec<LsTerm>> {
+    let mut terms = Vec::new();
+    let mut chars = raw.chars().peekable();
+
+    while let Some(&ch) = chars.peek() {
+        if ch.is_whitespace() {
+            chars.next();
+            continue;
+        }
+        let mut negated = false;
+        if ch == '-' {
+            chars.next();
+            if chars.peek().is_some_and(|c| !c.is_whitespace()) {
+                negated = true;
+            } else {
+                terms.push(LsTerm {
+                    negated: false,
+                    pred: LsPredicate::Text("-".to_owned()),
+                });
+                continue;
+            }
+        }
+        let whole_quoted = chars.peek() == Some(&'"');
+        let mut buf = String::new();
+        let mut in_quotes = false;
+        while let Some(&c) = chars.peek() {
+            if in_quotes && c == '\\' {
+                chars.next();
+                if let Some(&escaped) = chars.peek() {
+                    buf.push(escaped);
+                    chars.next();
+                } else {
+                    buf.push('\\');
+                }
+                continue;
+            }
+            if c == '"' {
+                in_quotes = !in_quotes;
+                chars.next();
+                continue;
+            }
+            if !in_quotes && c.is_whitespace() {
+                break;
+            }
+            buf.push(c);
+            chars.next();
+        }
+        if in_quotes {
+            return Err(SpotiError::new(
+                ErrorCode::EBadArg,
+                "unterminated double quote in `ls --where` expression",
+            )
+            .with_fix("spoticli ls --where \"owned:true name:\\\"French House\\\"\""));
+        }
+        if buf.is_empty() {
+            continue;
+        }
+        let pred = parse_ls_predicate(&buf, whole_quoted)?;
+        terms.push(LsTerm { negated, pred });
+    }
+
+    Ok(terms)
+}
+
+fn parse_ls_predicate(token: &str, whole_quoted: bool) -> Result<LsPredicate> {
+    if !whole_quoted && let Some((raw_key, raw_val)) = token.split_once(':') {
+        let key = raw_key.to_ascii_lowercase();
+        match key.as_str() {
+            "owned" => return Ok(LsPredicate::Owned(parse_ls_bool("owned", raw_val)?)),
+            "collab" | "collaborative" => {
+                return Ok(LsPredicate::Collab(parse_ls_bool(&key, raw_val)?));
+            }
+            "public" => return Ok(LsPredicate::Public(parse_ls_bool("public", raw_val)?)),
+            "coverage" => {
+                let cov = raw_val.trim().to_ascii_lowercase();
+                if matches!(
+                    cov.as_str(),
+                    "complete" | "restricted" | "unobserved" | "partial"
+                ) {
+                    return Ok(LsPredicate::Coverage(cov));
+                }
+                return Err(SpotiError::new(
+                    ErrorCode::EBadArg,
+                    format!(
+                        "invalid `coverage:` value `{raw_val}` (expected complete|restricted|unobserved|partial)"
+                    ),
+                )
+                .with_fix("spoticli ls --where coverage:complete"));
+            }
+            "owner" => return Ok(LsPredicate::Owner(raw_val.to_ascii_lowercase())),
+            "name" => return Ok(LsPredicate::Name(raw_val.to_ascii_lowercase())),
+            "items" => return Ok(LsPredicate::Items(parse_ls_items_match(raw_val)?)),
+            _ => {}
+        }
+    }
+    Ok(LsPredicate::Text(token.to_ascii_lowercase()))
+}
+
+fn parse_ls_bool(field: &str, raw: &str) -> Result<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        other => Err(SpotiError::new(
+            ErrorCode::EBadArg,
+            format!("invalid `{field}:` boolean `{other}` (expected true|false)"),
+        )
+        .with_fix(format!("spoticli ls --where {field}:true"))),
+    }
+}
+
+fn parse_ls_items_match(raw: &str) -> Result<LsItemsMatch> {
+    let trimmed = raw.trim();
+    let parse_num = |s: &str| {
+        s.trim().parse::<usize>().map_err(|_| {
+            SpotiError::new(
+                ErrorCode::EBadArg,
+                format!("invalid `items:` filter `{raw}` (expected >N, >=N, <N, <=N, =N, or A..B)"),
+            )
+            .with_fix("spoticli ls --where \"items:>20\"")
+        })
+    };
+    if let Some((a, b)) = trimmed.split_once("..") {
+        let low = parse_num(a)?;
+        let high = parse_num(b)?;
+        if low > high {
+            return Err(SpotiError::new(
+                ErrorCode::EBadArg,
+                format!("inverted `items:` range `{raw}` ({low} > {high})"),
+            )
+            .with_fix(format!("spoticli ls --where \"items:{high}..{low}\"")));
+        }
+        return Ok(LsItemsMatch::Range(low, high));
+    }
+    if let Some(rest) = trimmed.strip_prefix(">=") {
+        return Ok(LsItemsMatch::Ge(parse_num(rest)?));
+    }
+    if let Some(rest) = trimmed.strip_prefix("<=") {
+        return Ok(LsItemsMatch::Le(parse_num(rest)?));
+    }
+    if let Some(rest) = trimmed.strip_prefix('>') {
+        return Ok(LsItemsMatch::Gt(parse_num(rest)?));
+    }
+    if let Some(rest) = trimmed.strip_prefix('<') {
+        return Ok(LsItemsMatch::Lt(parse_num(rest)?));
+    }
+    if let Some(rest) = trimmed.strip_prefix('=') {
+        return Ok(LsItemsMatch::Eq(parse_num(rest)?));
+    }
+    Ok(LsItemsMatch::Eq(parse_num(trimmed)?))
+}
+
+fn serialize_clap_arg(arg: &clap::Arg) -> serde_json::Value {
+    let default_val = arg
+        .get_default_values()
+        .first()
+        .and_then(|v| v.to_str())
+        .map(str::to_owned);
+    serde_json::json!({
+        "id": arg.get_id().as_str(),
+        "long": arg.get_long(),
+        "short": arg.get_short().map(|c| c.to_string()),
+        "positional": arg.is_positional(),
+        "required": arg.is_required_set(),
+        "default": default_val,
+        "help": arg.get_help().map(ToString::to_string).unwrap_or_default(),
+    })
+}
+
+fn serialize_clap_subcommand(cmd: &clap::Command) -> serde_json::Value {
+    let name = cmd.get_name().to_owned();
+    let about = cmd.get_about().map(ToString::to_string).unwrap_or_default();
+    let usage = {
+        let mut cloned = cmd.clone();
+        let raw = cloned.render_usage().to_string();
+        raw.strip_prefix("Usage: ")
+            .unwrap_or(&raw)
+            .trim()
+            .to_owned()
+    };
+    let args: Vec<serde_json::Value> = cmd
+        .get_arguments()
+        .filter(|a| {
+            !a.is_hide_set()
+                && !a.is_global_set()
+                && a.get_id() != "help"
+                && a.get_id() != "version"
+        })
+        .map(serialize_clap_arg)
+        .collect();
+    let subcommands: Vec<serde_json::Value> = cmd
+        .get_subcommands()
+        .filter(|s| s.get_name() != "help")
+        .map(|s| {
+            let sub_usage = {
+                let mut cloned = s.clone();
+                let raw = cloned.render_usage().to_string();
+                raw.strip_prefix("Usage: ")
+                    .unwrap_or(&raw)
+                    .trim()
+                    .to_owned()
+            };
+            let sub_args: Vec<serde_json::Value> = s
+                .get_arguments()
+                .filter(|a| {
+                    !a.is_hide_set()
+                        && !a.is_global_set()
+                        && a.get_id() != "help"
+                        && a.get_id() != "version"
+                })
+                .map(serialize_clap_arg)
+                .collect();
+            serde_json::json!({
+                "name": s.get_name(),
+                "about": s.get_about().map(ToString::to_string).unwrap_or_default(),
+                "usage": sub_usage,
+                "args": sub_args,
+            })
+        })
+        .collect();
+    let mut obj = serde_json::json!({
+        "name": name,
+        "about": about,
+        "usage": usage,
+        "args": args,
+        "examples": examples_for_command(&name),
+    });
+    if !subcommands.is_empty()
+        && let Some(map) = obj.as_object_mut()
+    {
+        map.insert(
+            "subcommands".to_owned(),
+            serde_json::Value::Array(subcommands),
+        );
+    }
+    obj
+}
+
 fn group_virtual_folders<'a>(
     playlists: &'a [PlaylistRecord],
 ) -> BTreeMap<String, Vec<&'a PlaylistRecord>> {
     let mut tree: BTreeMap<String, Vec<&'a PlaylistRecord>> = BTreeMap::new();
     for pl in playlists {
-        let folder = if let Some(rest) = pl.name.strip_prefix('[')
+        let candidate = if let Some(rest) = pl.name.strip_prefix('[')
             && let Some((grp, _)) = rest.split_once(']')
         {
-            grp.trim().to_owned()
+            Some(grp.trim())
         } else if let Some((grp, _)) = pl.name.split_once(" / ") {
-            grp.trim().to_owned()
+            Some(grp.trim())
+        } else if let Some((grp, _)) = pl.name.split_once(" \u{00b7} ") {
+            Some(grp.trim())
         } else {
-            "(root)".to_owned()
+            None
         };
+        let folder = candidate
+            .filter(|g| !g.is_empty())
+            .map_or_else(|| "(root)".to_owned(), str::to_owned);
         tree.entry(folder).or_default().push(pl);
     }
     tree
@@ -2186,14 +3677,29 @@ fn sort_occurrence_ids(rows: &[OccurrenceRow], by: &str) -> Result<Vec<String>> 
     Ok(indexed.into_iter().map(|r| r.occ.clone()).collect())
 }
 
-fn format_error(err: &SpotiError, format: OutputFormat) -> CliOutput {
-    let env = serde_json::json!({
+fn format_error(err: &SpotiError, format: OutputFormat, warnings: &[String]) -> CliOutput {
+    let mut env = serde_json::json!({
         "error": err.to_envelope(),
     });
+    if !warnings.is_empty()
+        && let Some(map) = env.as_object_mut()
+    {
+        map.insert("warnings".to_owned(), serde_json::json!(warnings));
+    }
     let rendered = render_value(&env, format).unwrap_or_else(|_| format!("error: {}", err.message));
+    let stderr = if format.resolve() == OutputFormat::Human && !warnings.is_empty() {
+        let warn_lines = warnings
+            .iter()
+            .map(|w| format!("warning: {w}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        format!("{rendered}\n{warn_lines}\n")
+    } else {
+        format!("{rendered}\n")
+    };
     CliOutput {
         stdout: String::new(),
-        stderr: format!("{rendered}\n"),
+        stderr,
         exit_code: err.code.exit_code(),
     }
 }

@@ -242,6 +242,34 @@ impl Store {
                     PRIMARY KEY (set_name, ord)
                 );
 
+                CREATE TABLE IF NOT EXISTS cluster_runs (
+                    run_id INTEGER PRIMARY KEY,
+                    source_desc TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS cluster_members (
+                    run_id INTEGER NOT NULL REFERENCES cluster_runs(run_id) ON DELETE CASCADE,
+                    grp INTEGER NOT NULL,
+                    ord INTEGER NOT NULL,
+                    occ_ref TEXT NOT NULL,
+                    track_id TEXT,
+                    uri TEXT,
+                    title TEXT NOT NULL,
+                    artist TEXT NOT NULL,
+                    album TEXT NOT NULL,
+                    year INTEGER,
+                    kind TEXT NOT NULL,
+                    PRIMARY KEY (run_id, ord)
+                );
+                CREATE INDEX IF NOT EXISTS idx_cluster_members_run_grp ON cluster_members(run_id, grp);
+
+                CREATE TABLE IF NOT EXISTS mirror_meta (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
+
                 CREATE TABLE IF NOT EXISTS plans (
                     plan_id TEXT PRIMARY KEY,
                     digest TEXT NOT NULL,
@@ -377,43 +405,7 @@ impl Store {
                     SpotiError::new(ErrorCode::EInternal, format!("upsert track failed: {err}"))
                 })?;
 
-                let track_rowid: i64 = tx
-                    .prepare_cached("SELECT rowid FROM tracks WHERE id = ?1")
-                    .map_err(|err| {
-                        SpotiError::new(
-                            ErrorCode::EInternal,
-                            format!("prepare track rowid failed: {err}"),
-                        )
-                    })?
-                    .query_row(params![tid], |r| r.get(0))
-                    .map_err(|err| {
-                        SpotiError::new(
-                            ErrorCode::EInternal,
-                            format!("query track rowid failed: {err}"),
-                        )
-                    })?;
-
-                if let Ok(mut del_stmt) =
-                    tx.prepare_cached("DELETE FROM tracks_fts WHERE rowid = ?1")
-                {
-                    let _ = del_stmt.execute(params![track_rowid]);
-                }
-                tx.prepare_cached(
-                    "INSERT INTO tracks_fts (rowid, track_id, title, artist, album, tags) VALUES (?1, ?2, ?3, ?4, ?5, '')",
-                )
-                .map_err(|err| {
-                    SpotiError::new(ErrorCode::EInternal, format!("prepare fts failed: {err}"))
-                })?
-                .execute(params![
-                    track_rowid,
-                    tid,
-                    item.title,
-                    item.artist,
-                    item.album
-                ])
-                .map_err(|err| {
-                    SpotiError::new(ErrorCode::EInternal, format!("fts index failed: {err}"))
-                })?;
+                refresh_track_fts(&tx, tid)?;
             }
 
             if let Some(added) = &item.added_at
@@ -484,52 +476,49 @@ impl Store {
     }
 
     pub fn upsert_liked(&self, item: &IngestItem, added_at: &str) -> Result<()> {
-        let Some(tid) = &item.track_id else {
-            return Ok(());
+        upsert_liked_on(&self.conn, item, added_at)
+    }
+
+    pub fn replace_liked(&mut self, items: &[(IngestItem, String)]) -> Result<usize> {
+        let db_err = |err: rusqlite::Error| {
+            SpotiError::new(
+                ErrorCode::EInternal,
+                format!("replace liked tracks failed: {err}"),
+            )
         };
-        let uri = item
-            .uri
-            .clone()
-            .unwrap_or_else(|| format!("spotify:track:{tid}"));
-        self.conn
-            .execute(
-                "
-                INSERT INTO tracks (id, uri, title, artist, album, year, isrc, playable)
-                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-                ON CONFLICT(id) DO UPDATE SET
-                    title = excluded.title,
-                    artist = excluded.artist,
-                    album = excluded.album
-                ",
-                params![
-                    tid,
-                    uri,
-                    item.title,
-                    item.artist,
-                    item.album,
-                    item.year,
-                    item.isrc,
-                    item.playable.map(i32::from),
-                ],
-            )
-            .map_err(|err| {
-                SpotiError::new(
-                    ErrorCode::EInternal,
-                    format!("upsert liked track failed: {err}"),
-                )
-            })?;
-        self.conn
-            .execute(
-                "INSERT OR REPLACE INTO liked_tracks (track_id, added_at) VALUES (?1, ?2)",
-                params![tid, added_at],
-            )
-            .map_err(|err| {
-                SpotiError::new(
-                    ErrorCode::EInternal,
-                    format!("insert liked_tracks failed: {err}"),
-                )
-            })?;
-        Ok(())
+        let tx = self.conn.transaction().map_err(db_err)?;
+        let mut incoming_ids: HashSet<&str> = HashSet::with_capacity(items.len());
+        for (item, added_at) in items {
+            if let Some(tid) = item.track_id.as_deref() {
+                incoming_ids.insert(tid);
+                upsert_liked_on(&tx, item, added_at)?;
+            }
+        }
+
+        let existing_ids: Vec<String> = {
+            let mut stmt = tx
+                .prepare_cached("SELECT track_id FROM liked_tracks")
+                .map_err(db_err)?;
+            stmt.query_map([], |r| r.get::<_, String>(0))
+                .map_err(db_err)?
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(db_err)?
+        };
+
+        let mut pruned = 0usize;
+        {
+            let mut del_stmt = tx
+                .prepare_cached("DELETE FROM liked_tracks WHERE track_id = ?1")
+                .map_err(db_err)?;
+            for existing_id in &existing_ids {
+                if !incoming_ids.contains(existing_id.as_str()) {
+                    pruned += del_stmt.execute(params![existing_id]).map_err(db_err)?;
+                }
+            }
+        }
+
+        tx.commit().map_err(db_err)?;
+        Ok(pruned)
     }
 
     pub fn upsert_features(&self, track_id: &str, feat: &AudioFeatures) -> Result<()> {
@@ -583,12 +572,7 @@ impl Store {
                     })?;
             }
         }
-        let joined = tags.join(" ");
-        if let Ok(mut fts_stmt) = self.conn.prepare_cached(
-            "UPDATE tracks_fts SET tags = ?2 WHERE rowid = (SELECT rowid FROM tracks WHERE id = ?1)",
-        ) {
-            let _ = fts_stmt.execute(params![track_id, joined]);
-        }
+        refresh_track_fts(&self.conn, track_id)?;
         Ok(())
     }
 
@@ -803,6 +787,120 @@ impl Store {
         Ok(())
     }
 
+    pub fn set_meta(&self, key: &str, value: &str) -> Result<()> {
+        self.conn
+            .execute(
+                "INSERT INTO mirror_meta (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![key, value],
+            )
+            .map_err(|err| {
+                SpotiError::new(
+                    ErrorCode::EInternal,
+                    format!("set mirror_meta failed: {err}"),
+                )
+            })?;
+        Ok(())
+    }
+
+    pub fn get_meta(&self, key: &str) -> Result<Option<String>> {
+        self.conn
+            .query_row(
+                "SELECT value FROM mirror_meta WHERE key = ?1",
+                params![key],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|err| {
+                SpotiError::new(
+                    ErrorCode::EInternal,
+                    format!("get mirror_meta failed: {err}"),
+                )
+            })
+    }
+
+    pub fn mark_history_imported(&self, imported_at: &str) -> Result<()> {
+        self.set_meta("history_imported_at", imported_at)
+    }
+
+    pub fn has_history_imported(&self) -> Result<bool> {
+        if self.get_meta("history_imported_at")?.is_some() {
+            return Ok(true);
+        }
+        let has_track_history: i64 = self
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM tracks WHERE plays > 0 OR skip_rate IS NOT NULL)",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|err| {
+                SpotiError::new(
+                    ErrorCode::EInternal,
+                    format!("check history imported failed: {err}"),
+                )
+            })?;
+        Ok(has_track_history != 0)
+    }
+
+    pub fn update_playlist_details_local(
+        &self,
+        playlist_id: &str,
+        name: Option<&str>,
+        description: Option<&str>,
+        public: Option<bool>,
+    ) -> Result<()> {
+        if name.is_none() && description.is_none() && public.is_none() {
+            return Ok(());
+        }
+        self.conn
+            .execute(
+                "
+                UPDATE playlists
+                SET name = COALESCE(?2, name),
+                    description = COALESCE(?3, description),
+                    public = COALESCE(?4, public)
+                WHERE id = ?1
+                ",
+                params![playlist_id, name, description, public.map(i32::from)],
+            )
+            .map_err(|err| {
+                SpotiError::new(
+                    ErrorCode::EInternal,
+                    format!("update playlist details failed: {err}"),
+                )
+            })?;
+        Ok(())
+    }
+
+    pub fn record_saved_liked_uris(&mut self, uris: &[String], added_at: &str) -> Result<usize> {
+        let db_err = |err: rusqlite::Error| {
+            SpotiError::new(
+                ErrorCode::EInternal,
+                format!("record saved liked uris failed: {err}"),
+            )
+        };
+        let tx = self.conn.transaction().map_err(db_err)?;
+        let mut inserted = 0usize;
+        {
+            let mut stmt = tx
+                .prepare_cached(
+                    "INSERT OR IGNORE INTO liked_tracks (track_id, added_at)
+                     SELECT ?1, ?2 WHERE EXISTS (SELECT 1 FROM tracks WHERE id = ?1)",
+                )
+                .map_err(db_err)?;
+            for uri in uris {
+                if let Some(tid) = uri.strip_prefix("spotify:track:")
+                    && !tid.is_empty()
+                {
+                    inserted += stmt.execute(params![tid, added_at]).map_err(db_err)?;
+                }
+            }
+        }
+        tx.commit().map_err(db_err)?;
+        Ok(inserted)
+    }
+
     pub fn triage(&self) -> Result<TriageSummary> {
         let playlists_total = self.scalar_usize("SELECT COUNT(*) FROM playlists")?;
         let playlists_complete =
@@ -986,7 +1084,7 @@ impl Store {
                 SELECT o.pos, o.kind, o.track_id, o.uri, o.title, o.artist, o.album,
                        o.year, o.added_at, o.playable,
                        af.tempo, af.energy, af.valence,
-                       COALESCE(t.plays, 0), t.skip_rate
+                       COALESCE(t.plays, 0), t.skip_rate, t.isrc
                 FROM occurrences o
                 LEFT JOIN tracks t ON t.id = o.track_id
                 LEFT JOIN audio_features af ON af.track_id = o.track_id
@@ -1029,6 +1127,7 @@ impl Store {
                     artist: r.get(5)?,
                     album: r.get(6)?,
                     year: r.get(7)?,
+                    isrc: r.get(15)?,
                     added_at: r.get(8)?,
                     playable: r.get::<_, Option<i32>>(9)?.map(|v| v != 0),
                     bpm: r.get(10)?,
@@ -1056,7 +1155,7 @@ impl Store {
             .prepare(
                 "
                 SELECT t.id, t.uri, t.title, t.artist, t.album, t.year, l.added_at, t.playable,
-                       af.tempo, af.energy, af.valence, t.plays, t.skip_rate
+                       af.tempo, af.energy, af.valence, t.plays, t.skip_rate, t.isrc
                 FROM liked_tracks l
                 JOIN tracks t ON t.id = l.track_id
                 LEFT JOIN audio_features af ON af.track_id = t.id
@@ -1067,82 +1166,44 @@ impl Store {
                 SpotiError::new(ErrorCode::EInternal, format!("prepare failed: {err}"))
             })?;
 
-        let rows = stmt
+        let mut rows = stmt
             .query_map([], |r| {
                 let tid: String = r.get(0)?;
                 let short_ref = Some(format!("t:{}", &tid[..tid.len().min(5)]));
-                let pl_count = playlist_counts.get(&tid).copied().unwrap_or(0);
+                let playlist_count = playlist_counts.get(&tid).copied().unwrap_or(0);
                 let tags = tags_map.get(&tid).cloned().unwrap_or_default();
-                Ok((
-                    tid,
-                    short_ref,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
-                    r.get::<_, Option<i32>>(5)?,
-                    r.get::<_, String>(6)?,
-                    r.get::<_, Option<i32>>(7)?.map(|v| v != 0),
-                    r.get::<_, Option<f64>>(8)?,
-                    r.get::<_, Option<f64>>(9)?,
-                    r.get::<_, Option<f64>>(10)?,
-                    r.get::<_, u32>(11)?,
-                    r.get::<_, Option<f64>>(12)?,
-                    pl_count,
+                Ok(OccurrenceRow {
+                    occ: String::new(),
+                    pos: 0,
+                    kind: ItemKind::Track,
+                    r#ref: short_ref,
+                    uri: Some(r.get::<_, String>(1)?),
+                    title: r.get(2)?,
+                    artist: r.get(3)?,
+                    album: r.get(4)?,
+                    year: r.get(5)?,
+                    isrc: r.get(13)?,
+                    added_at: Some(r.get::<_, String>(6)?),
+                    playable: r.get::<_, Option<i32>>(7)?.map(|v| v != 0),
+                    bpm: r.get(8)?,
+                    energy: r.get(9)?,
+                    valence: r.get(10)?,
                     tags,
-                ))
+                    plays: r.get(11)?,
+                    skip_rate: r.get(12)?,
+                    playlist_count,
+                    liked: true,
+                })
             })
             .map_err(|err| SpotiError::new(ErrorCode::EInternal, format!("query failed: {err}")))?
             .collect::<std::result::Result<Vec<_>, _>>()
             .map_err(|err| SpotiError::new(ErrorCode::EInternal, format!("row error: {err}")))?;
 
-        Ok(rows
-            .into_iter()
-            .enumerate()
-            .map(
-                |(
-                    pos,
-                    (
-                        _tid,
-                        short_ref,
-                        uri,
-                        title,
-                        artist,
-                        album,
-                        year,
-                        added_at,
-                        playable,
-                        bpm,
-                        energy,
-                        valence,
-                        plays,
-                        skip_rate,
-                        playlist_count,
-                        tags,
-                    ),
-                )| OccurrenceRow {
-                    occ: format!("liked/{pos}"),
-                    pos,
-                    kind: ItemKind::Track,
-                    r#ref: short_ref,
-                    uri: Some(uri),
-                    artist,
-                    title,
-                    album,
-                    year,
-                    added_at: Some(added_at),
-                    bpm,
-                    energy,
-                    valence,
-                    tags,
-                    plays,
-                    skip_rate,
-                    playable,
-                    playlist_count,
-                    liked: true,
-                },
-            )
-            .collect())
+        for (pos, row) in rows.iter_mut().enumerate() {
+            row.occ = format!("liked/{pos}");
+            row.pos = pos;
+        }
+        Ok(rows)
     }
 
     pub fn load_source_occurrences(
@@ -1159,6 +1220,14 @@ impl Store {
             RefKind::Set(name) => {
                 let rows = self.load_set(&name)?;
                 Ok((Some(format!("s:{name}")), Coverage::Complete, rows))
+            }
+            RefKind::Cluster { run, group } => {
+                let label = match group {
+                    Some(g) => format!("c:{run}.{g}"),
+                    None => format!("c:{run}"),
+                };
+                let rows = self.load_cluster_occurrences(run, group)?;
+                Ok((Some(label), Coverage::Complete, rows))
             }
             _ => {
                 let pl = self.resolve_playlist(source)?;
@@ -1219,35 +1288,108 @@ impl Store {
         })
     }
 
-    fn eval_membership(&self, row: &OccurrenceRow, target: &str) -> EvalTri {
-        if target.eq_ignore_ascii_case("liked") {
-            return if row.liked {
-                EvalTri::True
-            } else {
+    pub fn eval_membership(&self, row: &OccurrenceRow, target: &str) -> EvalTri {
+        match parse_ref(target).kind {
+            RefKind::Liked => {
+                if row.liked {
+                    EvalTri::True
+                } else {
+                    EvalTri::False
+                }
+            }
+            RefKind::Set(name) => {
+                let exists: i64 = match row.uri.as_deref() {
+                    Some(uri) => self
+                        .conn
+                        .prepare_cached(
+                            "SELECT EXISTS(SELECT 1 FROM set_members WHERE set_name = ?1 AND uri = ?2)",
+                        )
+                        .and_then(|mut stmt| stmt.query_row(params![name, uri], |r| r.get(0)))
+                        .unwrap_or(0),
+                    None => self
+                        .conn
+                        .prepare_cached(
+                            "SELECT EXISTS(SELECT 1 FROM set_members WHERE set_name = ?1 AND occ_ref = ?2)",
+                        )
+                        .and_then(|mut stmt| stmt.query_row(params![name, row.occ], |r| r.get(0)))
+                        .unwrap_or(0),
+                };
+                if exists != 0 {
+                    EvalTri::True
+                } else {
+                    EvalTri::False
+                }
+            }
+            RefKind::Cluster { run, group } => {
+                let exists: i64 = match (group, row.uri.as_deref()) {
+                    (Some(g), Some(uri)) => self
+                        .conn
+                        .prepare_cached(
+                            "SELECT EXISTS(SELECT 1 FROM cluster_members WHERE run_id = ?1 AND grp = ?2 AND uri = ?3)",
+                        )
+                        .and_then(|mut stmt| {
+                            stmt.query_row(params![run as i64, g as i64, uri], |r| r.get(0))
+                        })
+                        .unwrap_or(0),
+                    (None, Some(uri)) => self
+                        .conn
+                        .prepare_cached(
+                            "SELECT EXISTS(SELECT 1 FROM cluster_members WHERE run_id = ?1 AND uri = ?2)",
+                        )
+                        .and_then(|mut stmt| {
+                            stmt.query_row(params![run as i64, uri], |r| r.get(0))
+                        })
+                        .unwrap_or(0),
+                    (Some(g), None) => self
+                        .conn
+                        .prepare_cached(
+                            "SELECT EXISTS(SELECT 1 FROM cluster_members WHERE run_id = ?1 AND grp = ?2 AND occ_ref = ?3)",
+                        )
+                        .and_then(|mut stmt| {
+                            stmt.query_row(params![run as i64, g as i64, row.occ], |r| r.get(0))
+                        })
+                        .unwrap_or(0),
+                    (None, None) => self
+                        .conn
+                        .prepare_cached(
+                            "SELECT EXISTS(SELECT 1 FROM cluster_members WHERE run_id = ?1 AND occ_ref = ?2)",
+                        )
+                        .and_then(|mut stmt| {
+                            stmt.query_row(params![run as i64, row.occ], |r| r.get(0))
+                        })
+                        .unwrap_or(0),
+                };
+                if exists != 0 {
+                    EvalTri::True
+                } else {
+                    EvalTri::False
+                }
+            }
+            _ => {
+                let Some(uri) = row.uri.as_deref() else {
+                    return EvalTri::False;
+                };
+                if let Ok(pl) = self.resolve_playlist(target)
+                    && let Some(vid) = pl.latest_view_id
+                {
+                    let exists: i64 = self
+                        .conn
+                        .prepare_cached(
+                            "SELECT EXISTS(SELECT 1 FROM occurrences WHERE view_id = ?1 AND uri = ?2)",
+                        )
+                        .and_then(|mut stmt| {
+                            stmt.query_row(params![vid as i64, uri], |r| r.get(0))
+                        })
+                        .unwrap_or(0);
+                    return if exists != 0 {
+                        EvalTri::True
+                    } else {
+                        EvalTri::False
+                    };
+                }
                 EvalTri::False
-            };
+            }
         }
-        let Some(uri) = row.uri.as_deref() else {
-            return EvalTri::False;
-        };
-        if let Ok(pl) = self.resolve_playlist(target)
-            && let Some(vid) = pl.latest_view_id
-        {
-            let count: i64 = self
-                .conn
-                .query_row(
-                    "SELECT COUNT(*) FROM occurrences WHERE view_id = ?1 AND uri = ?2",
-                    params![vid as i64, uri],
-                    |r| r.get(0),
-                )
-                .unwrap_or(0);
-            return if count > 0 {
-                EvalTri::True
-            } else {
-                EvalTri::False
-            };
-        }
-        EvalTri::False
     }
 
     pub fn save_set(
@@ -1337,7 +1479,7 @@ impl Store {
             .prepare(
                 "
                 SELECT sm.ord, sm.occ_ref, sm.track_id, sm.uri, sm.title, sm.artist, sm.album, sm.year, sm.kind,
-                       af.tempo, af.energy, af.valence, COALESCE(t.plays, 0), t.skip_rate, t.playable
+                       af.tempo, af.energy, af.valence, COALESCE(t.plays, 0), t.skip_rate, t.playable, t.isrc
                 FROM set_members sm
                 LEFT JOIN tracks t ON t.id = sm.track_id
                 LEFT JOIN audio_features af ON af.track_id = sm.track_id
@@ -1375,6 +1517,7 @@ impl Store {
                     artist: r.get(5)?,
                     album: r.get(6)?,
                     year: r.get(7)?,
+                    isrc: r.get(15)?,
                     added_at: None,
                     bpm: r.get(9)?,
                     energy: r.get(10)?,
@@ -1390,6 +1533,246 @@ impl Store {
             .map_err(|err| SpotiError::new(ErrorCode::EInternal, format!("query failed: {err}")))?
             .collect::<std::result::Result<Vec<_>, _>>()
             .map_err(|err| SpotiError::new(ErrorCode::EInternal, format!("row error: {err}")))?;
+
+        Ok(rows)
+    }
+
+    pub fn allocate_cluster_run_id(&self) -> Result<u64> {
+        let next_val: i64 = self
+            .conn
+            .query_row(
+                "
+                INSERT INTO id_sequences (prefix, last_val)
+                VALUES ('c', 1)
+                ON CONFLICT(prefix) DO UPDATE SET last_val = id_sequences.last_val + 1
+                RETURNING last_val
+                ",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|err| {
+                SpotiError::new(
+                    ErrorCode::EInternal,
+                    format!("allocate cluster run id failed: {err}"),
+                )
+            })?;
+        Ok(next_val as u64)
+    }
+
+    pub fn save_cluster_run(
+        &mut self,
+        run_id: u64,
+        source_desc: &str,
+        payload_json: &str,
+        created_at: &str,
+        members: &[(usize, &OccurrenceRow)],
+    ) -> Result<()> {
+        let db_err = |err: rusqlite::Error| {
+            SpotiError::new(
+                ErrorCode::EInternal,
+                format!("save cluster run failed: {err}"),
+            )
+        };
+        let tx = self.conn.transaction().map_err(db_err)?;
+        tx.execute(
+            "INSERT OR REPLACE INTO cluster_runs (run_id, source_desc, payload_json, created_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![run_id as i64, source_desc, payload_json, created_at],
+        )
+        .map_err(db_err)?;
+        tx.execute(
+            "DELETE FROM cluster_members WHERE run_id = ?1",
+            params![run_id as i64],
+        )
+        .map_err(db_err)?;
+        {
+            let mut stmt = tx
+                .prepare_cached(
+                    "
+                    INSERT INTO cluster_members (
+                        run_id, grp, ord, occ_ref, track_id, uri, title, artist, album, year, kind
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                    ",
+                )
+                .map_err(db_err)?;
+            for (ord, (grp, row)) in members.iter().enumerate() {
+                let tid = row
+                    .uri
+                    .as_deref()
+                    .and_then(|u| u.strip_prefix("spotify:track:"))
+                    .map(str::to_owned);
+                stmt.execute(params![
+                    run_id as i64,
+                    *grp as i64,
+                    ord as i64,
+                    row.occ,
+                    tid,
+                    row.uri,
+                    row.title,
+                    row.artist,
+                    row.album,
+                    row.year,
+                    row.kind.as_str(),
+                ])
+                .map_err(db_err)?;
+            }
+        }
+        tx.commit().map_err(db_err)
+    }
+
+    pub fn load_cluster_run_json(&self, run_id: u64) -> Result<(String, String)> {
+        self.conn
+            .query_row(
+                "SELECT source_desc, payload_json FROM cluster_runs WHERE run_id = ?1",
+                params![run_id as i64],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
+            .optional()
+            .map_err(|err| {
+                SpotiError::new(
+                    ErrorCode::EInternal,
+                    format!("load cluster run failed: {err}"),
+                )
+            })?
+            .ok_or_else(|| {
+                SpotiError::new(
+                    ErrorCode::ENotFound,
+                    format!("cluster run `c:{run_id}` not found"),
+                )
+                .with_fix("spoticli cluster <source>")
+            })
+    }
+
+    pub fn load_cluster_occurrences(
+        &self,
+        run_id: u64,
+        group: Option<usize>,
+    ) -> Result<Vec<OccurrenceRow>> {
+        let exists: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT run_id FROM cluster_runs WHERE run_id = ?1",
+                params![run_id as i64],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|err| {
+                SpotiError::new(
+                    ErrorCode::EInternal,
+                    format!("query cluster run failed: {err}"),
+                )
+            })?;
+
+        if exists.is_none() {
+            return Err(SpotiError::new(
+                ErrorCode::ENotFound,
+                format!("cluster run `c:{run_id}` not found"),
+            )
+            .with_fix("spoticli cluster <source>"));
+        }
+
+        let playlist_counts = self.track_playlist_counts()?;
+        let liked_ids = self.liked_track_set()?;
+        let tags_map = self.all_track_tags()?;
+
+        let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<OccurrenceRow> {
+            let ord = r.get::<_, i64>(0)? as usize;
+            let occ_ref: String = r.get(1)?;
+            let tid: Option<String> = r.get(2)?;
+            let short_ref = tid
+                .as_deref()
+                .map(|id| format!("t:{}", &id[..id.len().min(5)]));
+            let pl_count = tid
+                .as_deref()
+                .and_then(|id| playlist_counts.get(id).copied())
+                .unwrap_or(0);
+            let liked = tid.as_deref().is_some_and(|id| liked_ids.contains(id));
+            let tags = tid
+                .as_deref()
+                .and_then(|id| tags_map.get(id).cloned())
+                .unwrap_or_default();
+
+            Ok(OccurrenceRow {
+                occ: occ_ref,
+                pos: ord,
+                kind: ItemKind::from_db(&r.get::<_, String>(8)?),
+                r#ref: short_ref,
+                uri: r.get(3)?,
+                title: r.get(4)?,
+                artist: r.get(5)?,
+                album: r.get(6)?,
+                year: r.get(7)?,
+                isrc: r.get(15)?,
+                added_at: None,
+                bpm: r.get(9)?,
+                energy: r.get(10)?,
+                valence: r.get(11)?,
+                tags,
+                plays: r.get(12)?,
+                skip_rate: r.get(13)?,
+                playable: r.get::<_, Option<i32>>(14)?.map(|v| v != 0),
+                playlist_count: pl_count,
+                liked,
+            })
+        };
+
+        let rows = if let Some(grp) = group {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "
+                    SELECT cm.ord, cm.occ_ref, cm.track_id, cm.uri, cm.title, cm.artist, cm.album, cm.year, cm.kind,
+                           af.tempo, af.energy, af.valence, COALESCE(t.plays, 0), t.skip_rate, t.playable, t.isrc
+                    FROM cluster_members cm
+                    LEFT JOIN tracks t ON t.id = cm.track_id
+                    LEFT JOIN audio_features af ON af.track_id = cm.track_id
+                    WHERE cm.run_id = ?1 AND cm.grp = ?2
+                    ORDER BY cm.ord ASC
+                    ",
+                )
+                .map_err(|err| {
+                    SpotiError::new(ErrorCode::EInternal, format!("prepare failed: {err}"))
+                })?;
+            stmt.query_map(params![run_id as i64, grp as i64], map_row)
+                .map_err(|err| {
+                    SpotiError::new(ErrorCode::EInternal, format!("query failed: {err}"))
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(|err| SpotiError::new(ErrorCode::EInternal, format!("row error: {err}")))?
+        } else {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "
+                    SELECT cm.ord, cm.occ_ref, cm.track_id, cm.uri, cm.title, cm.artist, cm.album, cm.year, cm.kind,
+                           af.tempo, af.energy, af.valence, COALESCE(t.plays, 0), t.skip_rate, t.playable, t.isrc
+                    FROM cluster_members cm
+                    LEFT JOIN tracks t ON t.id = cm.track_id
+                    LEFT JOIN audio_features af ON af.track_id = cm.track_id
+                    WHERE cm.run_id = ?1
+                    ORDER BY cm.ord ASC
+                    ",
+                )
+                .map_err(|err| {
+                    SpotiError::new(ErrorCode::EInternal, format!("prepare failed: {err}"))
+                })?;
+            stmt.query_map(params![run_id as i64], map_row)
+                .map_err(|err| {
+                    SpotiError::new(ErrorCode::EInternal, format!("query failed: {err}"))
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(|err| SpotiError::new(ErrorCode::EInternal, format!("row error: {err}")))?
+        };
+
+        if let Some(g) = group
+            && rows.is_empty()
+        {
+            return Err(SpotiError::new(
+                ErrorCode::ENotFound,
+                format!("cluster group c:{run_id}.{g} not found"),
+            )
+            .with_fix("spoticli cluster <source>"));
+        }
 
         Ok(rows)
     }
@@ -1529,7 +1912,7 @@ impl Store {
             .prepare(
                 "
                 SELECT t.id, t.uri, t.title, t.artist, t.album, t.year, t.playable,
-                       af.tempo, af.energy, af.valence, t.plays, t.skip_rate
+                       af.tempo, af.energy, af.valence, t.plays, t.skip_rate, t.isrc
                 FROM tracks t
                 LEFT JOIN audio_features af ON af.track_id = t.id
                 ORDER BY t.artist COLLATE NOCASE ASC, t.title COLLATE NOCASE ASC
@@ -1539,83 +1922,44 @@ impl Store {
                 SpotiError::new(ErrorCode::EInternal, format!("prepare failed: {err}"))
             })?;
 
-        let rows = stmt
+        let mut rows = stmt
             .query_map([], |r| {
                 let tid: String = r.get(0)?;
                 let short_ref = Some(format!("t:{}", &tid[..tid.len().min(5)]));
-                let pl_count = playlist_counts.get(&tid).copied().unwrap_or(0);
+                let playlist_count = playlist_counts.get(&tid).copied().unwrap_or(0);
                 let liked = liked_ids.contains(&tid);
                 let tags = tags_map.get(&tid).cloned().unwrap_or_default();
-                Ok((
-                    tid,
-                    short_ref,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
-                    r.get::<_, Option<i32>>(5)?,
-                    r.get::<_, Option<i32>>(6)?.map(|v| v != 0),
-                    r.get::<_, Option<f64>>(7)?,
-                    r.get::<_, Option<f64>>(8)?,
-                    r.get::<_, Option<f64>>(9)?,
-                    r.get::<_, u32>(10)?,
-                    r.get::<_, Option<f64>>(11)?,
-                    pl_count,
-                    liked,
+                Ok(OccurrenceRow {
+                    occ: format!("lib/{tid}"),
+                    pos: 0,
+                    kind: ItemKind::Track,
+                    r#ref: short_ref,
+                    uri: Some(r.get::<_, String>(1)?),
+                    title: r.get(2)?,
+                    artist: r.get(3)?,
+                    album: r.get(4)?,
+                    year: r.get(5)?,
+                    isrc: r.get(12)?,
+                    added_at: None,
+                    playable: r.get::<_, Option<i32>>(6)?.map(|v| v != 0),
+                    bpm: r.get(7)?,
+                    energy: r.get(8)?,
+                    valence: r.get(9)?,
                     tags,
-                ))
+                    plays: r.get(10)?,
+                    skip_rate: r.get(11)?,
+                    playlist_count,
+                    liked,
+                })
             })
             .map_err(|err| SpotiError::new(ErrorCode::EInternal, format!("query failed: {err}")))?
             .collect::<std::result::Result<Vec<_>, _>>()
             .map_err(|err| SpotiError::new(ErrorCode::EInternal, format!("row error: {err}")))?;
 
-        Ok(rows
-            .into_iter()
-            .enumerate()
-            .map(
-                |(
-                    pos,
-                    (
-                        tid,
-                        short_ref,
-                        uri,
-                        title,
-                        artist,
-                        album,
-                        year,
-                        playable,
-                        bpm,
-                        energy,
-                        valence,
-                        plays,
-                        skip_rate,
-                        playlist_count,
-                        liked,
-                        tags,
-                    ),
-                )| OccurrenceRow {
-                    occ: format!("lib/{tid}"),
-                    pos,
-                    kind: ItemKind::Track,
-                    r#ref: short_ref,
-                    uri: Some(uri),
-                    artist,
-                    title,
-                    album,
-                    year,
-                    added_at: None,
-                    bpm,
-                    energy,
-                    valence,
-                    tags,
-                    plays,
-                    skip_rate,
-                    playable,
-                    playlist_count,
-                    liked,
-                },
-            )
-            .collect())
+        for (pos, row) in rows.iter_mut().enumerate() {
+            row.pos = pos;
+        }
+        Ok(rows)
     }
 
     pub fn allocate_id(&self, prefix: &str) -> Result<String> {
@@ -1893,6 +2237,109 @@ impl Store {
     }
 }
 
+fn refresh_track_fts(conn: &Connection, track_id: &str) -> Result<()> {
+    let db_err = |err: rusqlite::Error| {
+        SpotiError::new(
+            ErrorCode::EInternal,
+            format!("refresh tracks_fts failed: {err}"),
+        )
+    };
+    let row: Option<(i64, String, String, String, String)> = conn
+        .prepare_cached(
+            "
+            SELECT t.rowid, t.title, t.artist, t.album,
+                   COALESCE((SELECT GROUP_CONCAT(tag, ' ') FROM track_tags WHERE track_id = ?1), '')
+            FROM tracks t
+            WHERE t.id = ?1
+            ",
+        )
+        .map_err(db_err)?
+        .query_row(params![track_id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })
+        .optional()
+        .map_err(db_err)?;
+
+    let Some((rowid, title, artist, album, tags)) = row else {
+        return Ok(());
+    };
+
+    conn.prepare_cached("DELETE FROM tracks_fts WHERE rowid = ?1")
+        .map_err(db_err)?
+        .execute(params![rowid])
+        .map_err(db_err)?;
+
+    conn.prepare_cached(
+        "INSERT INTO tracks_fts (rowid, track_id, title, artist, album, tags) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+    )
+    .map_err(db_err)?
+    .execute(params![rowid, track_id, title, artist, album, tags])
+    .map_err(db_err)?;
+
+    Ok(())
+}
+
+fn upsert_liked_on(conn: &Connection, item: &IngestItem, added_at: &str) -> Result<()> {
+    let Some(tid) = item.track_id.as_deref() else {
+        return Ok(());
+    };
+    let uri = item
+        .uri
+        .clone()
+        .unwrap_or_else(|| format!("spotify:track:{tid}"));
+    conn.prepare_cached(
+        "
+        INSERT INTO tracks (id, uri, title, artist, album, year, isrc, playable)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+        ON CONFLICT(id) DO UPDATE SET
+            title = excluded.title,
+            artist = excluded.artist,
+            album = excluded.album,
+            year = COALESCE(excluded.year, tracks.year),
+            isrc = COALESCE(excluded.isrc, tracks.isrc),
+            playable = COALESCE(excluded.playable, tracks.playable)
+        ",
+    )
+    .map_err(|err| {
+        SpotiError::new(
+            ErrorCode::EInternal,
+            format!("prepare upsert liked track failed: {err}"),
+        )
+    })?
+    .execute(params![
+        tid,
+        uri,
+        item.title,
+        item.artist,
+        item.album,
+        item.year,
+        item.isrc,
+        item.playable.map(i32::from),
+    ])
+    .map_err(|err| {
+        SpotiError::new(
+            ErrorCode::EInternal,
+            format!("upsert liked track failed: {err}"),
+        )
+    })?;
+    refresh_track_fts(conn, tid)?;
+    conn.prepare_cached("INSERT OR REPLACE INTO liked_tracks (track_id, added_at) VALUES (?1, ?2)")
+        .map_err(|err| {
+            SpotiError::new(
+                ErrorCode::EInternal,
+                format!("prepare insert liked_tracks failed: {err}"),
+            )
+        })?
+        .execute(params![tid, added_at])
+        .map_err(|err| {
+            SpotiError::new(
+                ErrorCode::EInternal,
+                format!("insert liked_tracks failed: {err}"),
+            )
+        })?;
+    Ok(())
+}
+
 fn match_bare_playlist_token(all: &[PlaylistRecord], tok: &str) -> Vec<PlaylistRecord> {
     let exact_id: Vec<_> = all.iter().filter(|p| p.id == tok).cloned().collect();
     if !exact_id.is_empty() {
@@ -1943,5 +2390,572 @@ fn median(values: &mut [f64]) -> Option<f64> {
         Some(values[mid])
     } else {
         Some(f64::midpoint(values[mid - 1], values[mid]))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_playlist(id: &str, name: &str) -> PlaylistRecord {
+        PlaylistRecord {
+            id: id.to_owned(),
+            short_ref: String::new(),
+            name: name.to_owned(),
+            description: "initial desc".to_owned(),
+            owner_id: "me".to_owned(),
+            owned_by_me: true,
+            collaborative: false,
+            public: Some(false),
+            snapshot_id: Some("snap_1".to_owned()),
+            coverage: Coverage::Complete,
+            item_count: None,
+            latest_view_id: None,
+            last_added_at: None,
+        }
+    }
+
+    fn sample_ingest(
+        id: &str,
+        title: &str,
+        artist: &str,
+        album: &str,
+        isrc: Option<&str>,
+    ) -> IngestItem {
+        IngestItem {
+            kind: ItemKind::Track,
+            track_id: Some(id.to_owned()),
+            uri: Some(format!("spotify:track:{id}")),
+            title: title.to_owned(),
+            artist: artist.to_owned(),
+            album: album.to_owned(),
+            year: Some(2001),
+            isrc: isrc.map(str::to_owned),
+            added_at: Some("2025-01-10T12:00:00Z".to_owned()),
+            playable: Some(true),
+        }
+    }
+
+    #[test]
+    fn cluster_runs_save_load_update_and_selectors() {
+        let mut store = Store::open_in_memory().expect("open in memory");
+        let pl = sample_playlist("pl_main_0001", "Main Mix");
+        store.upsert_playlist_meta(&pl).expect("upsert playlist");
+        let items = vec![
+            sample_ingest(
+                "trk_a1",
+                "Teardrop",
+                "Massive Attack",
+                "Mezzanine",
+                Some("GBAAA9800001"),
+            ),
+            sample_ingest(
+                "trk_b2",
+                "Windowlicker",
+                "Aphex Twin",
+                "Windowlicker EP",
+                Some("GBWAR9900002"),
+            ),
+            sample_ingest(
+                "trk_c3",
+                "Archangel",
+                "Burial",
+                "Untrue",
+                Some("GBHYP0700003"),
+            ),
+        ];
+        store
+            .ingest_playlist_view(
+                "pl_main_0001",
+                Some("snap_1"),
+                Coverage::Complete,
+                "2025-01-15T00:00:00Z",
+                &items,
+            )
+            .expect("ingest playlist");
+
+        let pl_loaded = store
+            .resolve_playlist("pl_main_0001")
+            .expect("resolve playlist");
+        let occs = store
+            .load_playlist_occurrences(&pl_loaded)
+            .expect("load occs");
+        assert_eq!(occs.len(), 3);
+
+        let run1 = store.allocate_cluster_run_id().expect("alloc run 1");
+        let run2 = store.allocate_cluster_run_id().expect("alloc run 2");
+        assert_eq!(run1, 1);
+        assert_eq!(run2, 2);
+
+        store
+            .save_cluster_run(
+                run1,
+                "Main Mix",
+                r#"{"run_id":1,"k":2}"#,
+                "2025-01-15T01:00:00Z",
+                &[(1, &occs[0]), (2, &occs[1]), (2, &occs[2])],
+            )
+            .expect("save cluster run");
+
+        let (src, json) = store
+            .load_cluster_run_json(run1)
+            .expect("load cluster json");
+        assert_eq!(src, "Main Mix");
+        assert_eq!(json, r#"{"run_id":1,"k":2}"#);
+
+        // Enrich after saving cluster to verify live joins on load.
+        store
+            .upsert_features(
+                "trk_b2",
+                &AudioFeatures {
+                    tempo: Some(128.0),
+                    energy: Some(0.85),
+                    valence: Some(0.45),
+                    danceability: None,
+                    acousticness: None,
+                    instrumentalness: None,
+                },
+            )
+            .expect("upsert features");
+        store
+            .add_tags("trk_b2", &["idm", "electronic"])
+            .expect("add tags");
+        store
+            .upsert_liked(&items[1], "2025-01-16T00:00:00Z")
+            .expect("upsert liked");
+
+        let (label_grp, cov_grp, grp2) =
+            store.load_source_occurrences("c:1.2").expect("load c:1.2");
+        assert_eq!(label_grp.as_deref(), Some("c:1.2"));
+        assert_eq!(cov_grp, Coverage::Complete);
+        assert_eq!(grp2.len(), 2);
+        assert_eq!(grp2[0].title, "Windowlicker");
+        assert_eq!(grp2[0].bpm, Some(128.0));
+        assert_eq!(grp2[0].isrc.as_deref(), Some("GBWAR9900002"));
+        assert!(grp2[0].liked);
+        assert_eq!(grp2[0].playlist_count, 1);
+        assert_eq!(
+            grp2[0].tags,
+            vec!["electronic".to_owned(), "idm".to_owned()]
+        );
+        assert_eq!(grp2[1].title, "Archangel");
+        assert_eq!(grp2[1].isrc.as_deref(), Some("GBHYP0700003"));
+
+        let (label_all, cov_all, all_members) =
+            store.load_source_occurrences("c:1").expect("load c:1");
+        assert_eq!(label_all.as_deref(), Some("c:1"));
+        assert_eq!(cov_all, Coverage::Complete);
+        assert_eq!(all_members.len(), 3);
+
+        // Missing group returns ENotFound.
+        let missing_grp = store
+            .load_source_occurrences("c:1.9")
+            .expect_err("missing group should fail");
+        assert_eq!(missing_grp.code, ErrorCode::ENotFound);
+        assert!(missing_grp.message.contains("c:1.9"));
+
+        // Missing run returns ENotFound.
+        let missing_run = store
+            .load_cluster_run_json(99)
+            .expect_err("missing run should fail");
+        assert_eq!(missing_run.code, ErrorCode::ENotFound);
+
+        // Updating an existing cluster run replaces its payload and members.
+        store
+            .save_cluster_run(
+                run1,
+                "Main Mix v2",
+                r#"{"run_id":1,"k":1}"#,
+                "2025-01-16T02:00:00Z",
+                &[(1, &occs[0])],
+            )
+            .expect("update cluster run");
+        let (src2, json2) = store.load_cluster_run_json(run1).expect("reload json");
+        assert_eq!(src2, "Main Mix v2");
+        assert_eq!(json2, r#"{"run_id":1,"k":1}"#);
+        let updated = store
+            .load_cluster_occurrences(run1, None)
+            .expect("reload members");
+        assert_eq!(updated.len(), 1);
+        assert_eq!(updated[0].title, "Teardrop");
+        assert!(store.load_cluster_occurrences(run1, Some(2)).is_err());
+    }
+
+    #[test]
+    fn replace_liked_prunes_unliked_and_indexes_liked_only_tracks_in_fts() {
+        let mut store = Store::open_in_memory().expect("open in memory");
+        let t1 = sample_ingest(
+            "lik_01",
+            "Halcyon On And On",
+            "Orbital",
+            "Orbital 2",
+            Some("GBLDN9300001"),
+        );
+        let t2 = sample_ingest(
+            "lik_02",
+            "Roygbiv",
+            "Boards of Canada",
+            "Music Has the Right to Children",
+            Some("GBWAR9800002"),
+        );
+        let t3 = sample_ingest(
+            "lik_03",
+            "Kiara",
+            "Bonobo",
+            "Black Sands",
+            Some("GBZEN1000003"),
+        );
+
+        // Upsert liked-only track directly and confirm FTS5 indexes it.
+        store
+            .upsert_liked(&t1, "2025-01-01T00:00:00Z")
+            .expect("upsert liked t1");
+        let hits = store
+            .fts_search_tracks("Halcyon", 10)
+            .expect("fts search t1");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].0, "lik_01");
+
+        // Replace liked set with [t2, t3]: t1 must be pruned (count = 1), t2 & t3 indexed in FTS5.
+        let pruned = store
+            .replace_liked(&[
+                (t2.clone(), "2025-01-02T00:00:00Z".to_owned()),
+                (t3.clone(), "2025-01-03T00:00:00Z".to_owned()),
+            ])
+            .expect("replace liked");
+        assert_eq!(pruned, 1);
+
+        let liked = store.load_liked_occurrences().expect("load liked");
+        let liked_titles: Vec<&str> = liked.iter().map(|r| r.title.as_str()).collect();
+        assert_eq!(liked_titles, vec!["Kiara", "Roygbiv"]);
+        assert_eq!(liked[0].isrc.as_deref(), Some("GBZEN1000003"));
+        assert_eq!(liked[1].isrc.as_deref(), Some("GBWAR9800002"));
+
+        let fts_roygbiv = store
+            .fts_search_tracks("Roygbiv", 10)
+            .expect("fts search t2");
+        assert_eq!(fts_roygbiv.len(), 1);
+        assert_eq!(fts_roygbiv[0].0, "lik_02");
+
+        let fts_bonobo = store
+            .fts_search_tracks("Bonobo", 10)
+            .expect("fts search t3");
+        assert_eq!(fts_bonobo.len(), 1);
+        assert_eq!(fts_bonobo[0].0, "lik_03");
+
+        // record_saved_liked_uris re-likes mirrored t1, ignores already-liked t2, unmirrored & non-track URIs.
+        let inserted = store
+            .record_saved_liked_uris(
+                &[
+                    "spotify:track:lik_01".to_owned(),
+                    "spotify:track:lik_02".to_owned(),
+                    "spotify:track:not_in_mirror".to_owned(),
+                    "spotify:episode:ep_999".to_owned(),
+                ],
+                "2025-01-05T00:00:00Z",
+            )
+            .expect("record saved liked uris");
+        assert_eq!(inserted, 1);
+        assert!(
+            store
+                .liked_track_set()
+                .expect("liked set")
+                .contains("lik_01")
+        );
+    }
+
+    #[test]
+    fn fts_preserves_tags_across_reingest_and_accumulates_add_tags() {
+        let mut store = Store::open_in_memory().expect("open in memory");
+        let pl = sample_playlist("pl_fts_0001", "FTS Playlist");
+        store.upsert_playlist_meta(&pl).expect("upsert playlist");
+        let track = sample_ingest(
+            "trk_fts1",
+            "Dayvan Cowboy",
+            "Boards of Canada",
+            "The Campfire Headphase",
+            None,
+        );
+
+        store
+            .ingest_playlist_view(
+                "pl_fts_0001",
+                Some("snap_1"),
+                Coverage::Complete,
+                "2025-02-01T00:00:00Z",
+                std::slice::from_ref(&track),
+            )
+            .expect("initial ingest");
+
+        // Two separate add_tags calls must BOTH remain searchable in tracks_fts.
+        store
+            .add_tags("trk_fts1", &["downtempo"])
+            .expect("first add_tags");
+        store
+            .add_tags("trk_fts1", &["shoegaze"])
+            .expect("second add_tags");
+
+        let hit_first = store
+            .fts_search_tracks("downtempo", 10)
+            .expect("fts downtempo");
+        assert_eq!(hit_first.len(), 1);
+        assert_eq!(hit_first[0].0, "trk_fts1");
+
+        let hit_second = store
+            .fts_search_tracks("shoegaze", 10)
+            .expect("fts shoegaze");
+        assert_eq!(hit_second.len(), 1);
+        assert_eq!(hit_second[0].0, "trk_fts1");
+
+        // Re-ingesting the playlist must NOT wipe existing tags from tracks_fts.
+        store
+            .ingest_playlist_view(
+                "pl_fts_0001",
+                Some("snap_2"),
+                Coverage::Complete,
+                "2025-02-02T00:00:00Z",
+                std::slice::from_ref(&track),
+            )
+            .expect("second ingest");
+
+        let hit_after_1 = store
+            .fts_search_tracks("downtempo", 10)
+            .expect("fts downtempo after reingest");
+        assert_eq!(hit_after_1.len(), 1);
+        assert_eq!(hit_after_1[0].0, "trk_fts1");
+
+        let hit_after_2 = store
+            .fts_search_tracks("shoegaze", 10)
+            .expect("fts shoegaze after reingest");
+        assert_eq!(hit_after_2.len(), 1);
+        assert_eq!(hit_after_2[0].0, "trk_fts1");
+    }
+
+    #[test]
+    fn mirror_meta_history_tracking_and_local_playlist_details() {
+        let store = Store::open_in_memory().expect("open in memory");
+        assert!(!store.has_history_imported().expect("fresh history false"));
+        assert_eq!(store.get_meta("missing").expect("get missing"), None);
+
+        store.set_meta("sync_v", "1").expect("set meta");
+        assert_eq!(
+            store.get_meta("sync_v").expect("get meta").as_deref(),
+            Some("1")
+        );
+        store.set_meta("sync_v", "2").expect("update meta");
+        assert_eq!(
+            store.get_meta("sync_v").expect("get updated").as_deref(),
+            Some("2")
+        );
+
+        // Case 1: mark_history_imported sets mirror_meta and flips has_history_imported.
+        store
+            .mark_history_imported("2025-03-01T10:00:00Z")
+            .expect("mark history");
+        assert!(store.has_history_imported().expect("marked history true"));
+        assert_eq!(
+            store
+                .get_meta("history_imported_at")
+                .expect("get history_imported_at")
+                .as_deref(),
+            Some("2025-03-01T10:00:00Z")
+        );
+
+        // Case 2: fresh store flips has_history_imported after set_track_history.
+        let mut store2 = Store::open_in_memory().expect("open store2");
+        let pl = sample_playlist("pl_hist_01", "History List");
+        store2.upsert_playlist_meta(&pl).expect("upsert pl");
+        store2
+            .ingest_playlist_view(
+                "pl_hist_01",
+                Some("snap_1"),
+                Coverage::Complete,
+                "2025-03-01T00:00:00Z",
+                &[sample_ingest(
+                    "trk_h1",
+                    "Nude",
+                    "Radiohead",
+                    "In Rainbows",
+                    None,
+                )],
+            )
+            .expect("ingest track");
+        assert!(!store2.has_history_imported().expect("no history yet"));
+        store2
+            .set_track_history("trk_h1", 5, Some(0.1))
+            .expect("set track history");
+        assert!(
+            store2
+                .has_history_imported()
+                .expect("track history makes true")
+        );
+
+        // update_playlist_details_local updates only supplied fields.
+        store2
+            .update_playlist_details_local("pl_hist_01", Some("Renamed"), None, Some(true))
+            .expect("partial details update");
+        let updated = store2
+            .resolve_playlist("pl_hist_01")
+            .expect("resolve updated");
+        assert_eq!(updated.name, "Renamed");
+        assert_eq!(updated.description, "initial desc");
+        assert_eq!(updated.public, Some(true));
+
+        store2
+            .update_playlist_details_local("pl_hist_01", None, Some("new description"), None)
+            .expect("desc update");
+        let updated2 = store2
+            .resolve_playlist("pl_hist_01")
+            .expect("resolve updated2");
+        assert_eq!(updated2.name, "Renamed");
+        assert_eq!(updated2.description, "new description");
+        assert_eq!(updated2.public, Some(true));
+    }
+
+    #[test]
+    fn isrc_populated_everywhere_and_eval_membership_supports_sets_and_clusters() {
+        let mut store = Store::open_in_memory().expect("open in memory");
+        let pl_a = sample_playlist("pl_alpha_1", "Alpha");
+        let pl_b = sample_playlist("pl_beta_2", "Beta");
+        store.upsert_playlist_meta(&pl_a).expect("upsert alpha");
+        store.upsert_playlist_meta(&pl_b).expect("upsert beta");
+
+        let item1 = sample_ingest(
+            "trk_001",
+            "Everything In Its Right Place",
+            "Radiohead",
+            "Kid A",
+            Some("GBAYE0000682"),
+        );
+        let item2 = sample_ingest(
+            "trk_002",
+            "Idioteque",
+            "Radiohead",
+            "Kid A",
+            Some("GBAYE0000689"),
+        );
+
+        store
+            .ingest_playlist_view(
+                "pl_alpha_1",
+                Some("s1"),
+                Coverage::Complete,
+                "2025-04-01T00:00:00Z",
+                &[item1.clone(), item2.clone()],
+            )
+            .expect("ingest alpha");
+        store
+            .ingest_playlist_view(
+                "pl_beta_2",
+                Some("s2"),
+                Coverage::Complete,
+                "2025-04-01T00:00:00Z",
+                std::slice::from_ref(&item2),
+            )
+            .expect("ingest beta");
+        store
+            .upsert_liked(&item1, "2025-04-02T00:00:00Z")
+            .expect("like item1");
+
+        let alpha_rec = store.resolve_playlist("pl_alpha_1").expect("resolve alpha");
+        let alpha_rows = store
+            .load_playlist_occurrences(&alpha_rec)
+            .expect("load alpha occs");
+        assert_eq!(alpha_rows.len(), 2);
+        assert_eq!(alpha_rows[0].isrc.as_deref(), Some("GBAYE0000682"));
+        assert_eq!(alpha_rows[1].isrc.as_deref(), Some("GBAYE0000689"));
+
+        let all_rows = store.all_tracks_as_occurrences().expect("load all tracks");
+        assert_eq!(all_rows.len(), 2);
+        let isrc_by_title: HashMap<&str, Option<&str>> = all_rows
+            .iter()
+            .map(|r| (r.title.as_str(), r.isrc.as_deref()))
+            .collect();
+        assert_eq!(
+            isrc_by_title.get("Everything In Its Right Place").copied(),
+            Some(Some("GBAYE0000682"))
+        );
+        assert_eq!(
+            isrc_by_title.get("Idioteque").copied(),
+            Some(Some("GBAYE0000689"))
+        );
+
+        // Save set s:opener with item1 only, and verify ISRC on load_set.
+        store
+            .save_set("opener", "Alpha", "2025-04-03T00:00:00Z", &alpha_rows[..1])
+            .expect("save set");
+        let set_rows = store.load_set("opener").expect("load set");
+        assert_eq!(set_rows.len(), 1);
+        assert_eq!(set_rows[0].isrc.as_deref(), Some("GBAYE0000682"));
+
+        // Save cluster run 1 with item1 in group 1 and item2 in group 2.
+        let run_id = store.allocate_cluster_run_id().expect("alloc cluster");
+        store
+            .save_cluster_run(
+                run_id,
+                "Alpha",
+                "{}",
+                "2025-04-03T00:00:00Z",
+                &[(1, &alpha_rows[0]), (2, &alpha_rows[1])],
+            )
+            .expect("save cluster");
+
+        // Verify eval_membership across playlist, liked, s:name, c:run, and c:run.grp.
+        assert_eq!(
+            store.eval_membership(&alpha_rows[0], "liked"),
+            EvalTri::True
+        );
+        assert_eq!(
+            store.eval_membership(&alpha_rows[1], "liked"),
+            EvalTri::False
+        );
+
+        assert_eq!(
+            store.eval_membership(&alpha_rows[0], "Beta"),
+            EvalTri::False
+        );
+        assert_eq!(store.eval_membership(&alpha_rows[1], "Beta"), EvalTri::True);
+
+        assert_eq!(
+            store.eval_membership(&alpha_rows[0], "s:opener"),
+            EvalTri::True
+        );
+        assert_eq!(
+            store.eval_membership(&alpha_rows[1], "s:opener"),
+            EvalTri::False
+        );
+
+        assert_eq!(store.eval_membership(&alpha_rows[0], "c:1"), EvalTri::True);
+        assert_eq!(
+            store.eval_membership(&alpha_rows[0], "c:1.1"),
+            EvalTri::True
+        );
+        assert_eq!(
+            store.eval_membership(&alpha_rows[0], "c:1.2"),
+            EvalTri::False
+        );
+        assert_eq!(
+            store.eval_membership(&alpha_rows[1], "c:1.2"),
+            EvalTri::True
+        );
+        assert_eq!(
+            store.eval_membership(&alpha_rows[1], "c:99.1"),
+            EvalTri::False
+        );
+
+        // Verify select_occurrences works end-to-end with in:s:... and in:c:... filters.
+        let slice = store
+            .select_occurrences(&SelectRequest {
+                source: "Alpha",
+                where_expr: Some("in:c:1.2 -in:s:opener"),
+                take_membership: None,
+                display_limit: None,
+                after_offset: 0,
+                save_as: None,
+                created_at: "2025-04-03T00:00:00Z",
+            })
+            .expect("select with in:c and in:s");
+        assert_eq!(slice.selected_count, 1);
+        assert_eq!(slice.shown_rows[0].title, "Idioteque");
     }
 }

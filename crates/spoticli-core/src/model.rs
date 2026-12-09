@@ -248,6 +248,8 @@ pub struct OccurrenceRow {
     pub title: String,
     pub album: String,
     pub year: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub isrc: Option<String>,
     pub added_at: Option<String>,
     pub bpm: Option<f64>,
     pub energy: Option<f64>,

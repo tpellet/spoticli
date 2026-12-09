@@ -12,18 +12,20 @@ Standard SaaS chat connectors cap playlist reads at 20–50 items, omit bulk wri
 
 `spoticli` solves this from first principles in pure, `#![forbid(unsafe_code)]` Rust:
 
-1. **Zero-Latency Local Mirror (`SQLite WAL + FTS5`)**: Incremental `snapshot_id` delta syncs keep playlists, Liked Songs, ISRCs, and enrichment local so reads, audits, and clustering execute in milliseconds with zero network calls.
-2. **Token-Optimal Output (`TOON`) & Progressive Disclosure**: Built directly on [`tru` (`toon_rust`)](https://github.com/Dicklesworthstone/toon_rust), emitting Token-Oriented Object Notation automatically when piped. Inspect 300 playlists in ~180 tokens (`triage`), profile a 4,000-track playlist in ~250 tokens (`show`), or partition it into ~60-token Cluster Cards (`cluster`) without ever passing 4,000 track IDs through an LLM context window.
+1. **Zero-Latency Local Mirror (`SQLite WAL + FTS5`)**: Incremental `snapshot_id` delta syncs keep playlists, Liked Songs, ISRCs, artist links, and enrichment local so reads, audits, and clustering execute in milliseconds with zero network calls. Full syncs atomically prune unliked tracks from `liked_tracks` (`replace_liked`), drop unfollowed playlists, and successful `plan apply` / `run resume` executions refresh the local mirror automatically.
+2. **Adaptive Output (`Human` TTY vs. Piped `TOON`) & Progressive Disclosure**: Renders structured, aligned human tables and key-value sections on interactive TTYs (`OutputFormat::Human`), and automatically switches to Token-Oriented Object Notation via [`tru` (`toon_rust`)](https://github.com/Dicklesworthstone/toon_rust) when piped to an agent or script (`--json` / `--robot-format toon|json|jsonl|compact|human`). Inspect 300 playlists in ~180 tokens (`triage`), filter playlists with `ls --where "owned:true items:>=20"`, profile a 4,000-track playlist in ~250 tokens (`show`), or partition it into ~60-token Cluster Cards (`cluster`).
 3. **`--limit` (Preview) vs. `--take` (Membership) Separation**: Previewing 6 sample rows (`spoticli select p:37i9 --where "bpm:120..132" --limit 6 --save-as s:house`) still binds `s:house` to **all** matching occurrences. Display pagination can never accidentally truncate a batch operation.
-4. **Occurrence-Exact Fidelity (`v7/184`)**: Playlists are modeled as ordered sequences of occurrences—preserving duplicate tracks (`[A, B, A]`), `spotify:local:` files, episodes, and unavailable slots.
-5. **Conservation of Music & Verified Plans**:
-   - Destructive or structural edits compile to a BLAKE3-digested `Plan` first (`spoticli plan apply <id> --expect <digest>`).
-   - **Orphan Guard (`E_WOULD_ORPHAN`)**: Refuses to remove or unfollow the last copy of a track across your playlists and Liked Songs unless `--orphans liked` (salvage) or `--orphans allow` is explicit.
-   - **LIS Minimal Range-Move Reordering**: Sorting compiles to minimal Longest Increasing Subsequence `PUT /playlists/{id}/items` range moves so original `added_at` timestamps and `spotify:local:` items survive untouched.
-   - **Audition Before Retirement**: Splitting a potpourri playlist creates and verifies private target playlists while leaving the original untouched (`source_removals = 0`) until you listen and approve retirement.
-6. **Two-Tier Hybrid Search & Post-2024 Enrichment**: Fuses SQLite FTS5 BM25 lexical search with pure-Rust 256-dim n-gram/tag vector projections via Reciprocal Rank Fusion (`--mode lexical|hybrid|semantic`). `spoticli enrich` adds tempo, energy and valence from ReccoBeats (40 Spotify track IDs per call) and tags each track with its artists' Spotify genres; `spoticli history import` adds play and skip counts from Spotify Extended Streaming History. Enrichment saves after every batch, so an interrupted run resumes where it stopped.
-7. **Rate limits handled in the client**: every request to Spotify and ReccoBeats goes through one throttle. A `429` holds all requests for its `Retry-After`, doubles the spacing between requests (250 ms up to 5 s), and the spacing shrinks again as calls succeed. Reads and idempotent writes also retry `5xx` answers and dropped connections with backoff; adds, deletes, reorders and creates are never resent blindly, because the plan ledger verifies and resumes them. `sync`, `enrich` and `plan apply` wait up to 5 minutes per pause and say so on the terminal; a longer wait stops with `E_RATE_LIMITED` and the command to resume.
-8. **Self-Describing Robot Mode**: `< 3 ms` zero-IO quickstart card on bare `spoticli`, `robot-docs`, `capabilities`, `introspect`, `doctor`, and forgiving CLI typo/alias normalization (`W_NORMALIZED`).
+4. **Occurrence-Exact Fidelity (`v7/184`)**: Playlists are modeled as ordered sequences of occurrences—preserving duplicate tracks (`[A, B, A]`), `spotify:local:` files, episodes, and `Unavailable` (`item: null`) slots without index drift.
+5. **Full Playlist Surgery, Conservation of Music & Verified Plans**:
+   - Destructive or structural edits (`create --from`, `add --to`, `move --from --to`, `rename`, `dedupe`, `rm`, `sort`, `split`, `unfollow`) compile to a BLAKE3-digested `Plan` first (`spoticli plan apply <id> --expect <digest>`).
+   - **Compact Plan Summaries**: Plans with steps exceeding 200 items summarize long URI/move arrays by default so large edits never blow up agent context; pass `spoticli plan show <id> --full` for raw unabridged arrays (the BLAKE3 digest always hashes the full canonical plan).
+   - **Orphan Guard (`E_WOULD_ORPHAN`)**: Refuses to remove or unfollow the last copy of a track across your playlists and Liked Songs unless `--orphans liked` (salvage) or `--orphans allow` is explicit—including batch unfollows across owned, collaborative, and `Coverage::Restricted` foreign playlists (sent in 40-URI `DELETE /me/library` batches).
+   - **LIS Minimal Range-Move Reordering & DJ Energy Arc**: `sort --by bpm|year|title|artist|added|arc` compiles to minimal Longest Increasing Subsequence `PUT /playlists/{id}/items` range moves so original `added_at` timestamps and `spotify:local:` items survive untouched.
+   - **Mid-Step Resumable & Undoable Execution**: `DeleteUriFromPlaylist` (per 100-URI chunk) and `LisRangeReorder` (per range move) checkpoint `StepProgress` mid-step, so `run resume <id>` continues from the exact next chunk/move without duplicates and `run undo <id>` algebraically inverts even a partially executed reorder.
+   - **Persisted Clustering & Audition Before Retirement**: `cluster` persists `c:<run>` / `c:<run>.<group>` handles in SQLite—with automatic deterministic 3D `(bpm, energy, valence)` k-means++ fallback when Spotify Dev Mode returns empty artist genres—letting you inspect (`items c:1.1`), refine with active-learning overrides (`cluster c:1 --assign v1/4=2 --label 1="Late Trip-Hop"`), and compile an Audition-Before-Retirement split (`split c:1`) that leaves the source untouched (`source_removals = 0`).
+6. **Two-Tier Hybrid Search & Post-2024 Enrichment**: Fuses SQLite FTS5 BM25 lexical search (including liked-only tracks and preserved tags) with pure-Rust 256-dim n-gram/tag vector projections via Reciprocal Rank Fusion (`--mode lexical|hybrid|semantic`), supporting `isrc:` normalized matching and `in:<ref>` across playlists, `liked`, `s:<name>`, and `c:<run>.<group>`. `spoticli enrich` adds tempo, energy, and valence from ReccoBeats (40 Spotify track IDs per call) and tags each track with its artists' Spotify genres; `spoticli history import` adds play and skip counts from Spotify Extended Streaming History (activating the `unplayed` flag in `audit dead`). Enrichment saves after every batch, so an interrupted run resumes where it stopped.
+7. **Rate Limits & Mid-Run 401 Refresh Handled in the Client**: Every request to Spotify and ReccoBeats goes through one throttle. A `429` holds all requests for its `Retry-After`, doubles the spacing between requests (250 ms up to 5 s), and the spacing shrinks again as calls succeed. Reads and idempotent writes also retry `5xx` answers and dropped connections with backoff; adds, deletes, reorders, and creates are never resent blindly, because the plan ledger verifies and resumes them. `sync`, `enrich`, and `plan apply` wait up to 5 minutes per pause and emit wait notices to `stderr` (even in non-TTY / piped agent sessions); a longer wait stops with `E_RATE_LIMITED` and the command to resume. Stored OAuth tokens refresh proactively before expiry and automatically recover mid-run from HTTP `401` responses.
+8. **Self-Describing Robot Mode**: `< 3 ms` zero-IO quickstart card on bare `spoticli`, `robot-docs`, `capabilities`, clap-derived `introspect [cmd]`, `doctor`, and forgiving CLI typo/alias normalization (`W_NORMALIZED`).
 
 ---
 
@@ -48,13 +50,13 @@ Thank you, Jeffrey, for raising the bar on how fast, safe, and ergonomic Rust CL
 ```text
 spoticli/
 ├── crates/
-│   ├── spoticli-core/    # Domain types (Occurrences, ShortRefs, Sets), unified Query AST, ErrorEnvelope, TOON (`tru`) formatter
-│   ├── spoticli-store/   # Embedded SQLite (WAL + FTS5 + JSON1) mirror, Views, selection persistence, statistical profiles
-│   ├── spoticli-api/     # 2026 Spotify Web API client, 127.0.0.1 PKCE S256, 50/100/40/10 limits, ReccoBeats adapter
+│   ├── spoticli-core/    # Domain types (Occurrences, ShortRefs, Sets, Clusters), unified Query AST, ErrorEnvelope, Human TTY & TOON (`tru`) formatters
+│   ├── spoticli-store/   # Embedded SQLite (WAL + FTS5 + JSON1) mirror, Views, sets, cluster_runs, mirror_meta, atomic replace_liked
+│   ├── spoticli-api/     # 2026 Spotify Web API client, 127.0.0.1 PKCE S256 (15 scopes), mid-run 401 refresh, 50/100/40/10 limits, ReccoBeats adapter
 │   ├── spoticli-search/  # Two-tier FTS5 BM25 + 256-dim vector Reciprocal Rank Fusion (RRF) & token-budgeted `pack`
-│   ├── spoticli-graph/   # Dead-playlist containment DAG, Shannon entropy potpourri scorer, seeded clustering, LIS solver
-│   ├── spoticli-tx/      # Conservation-checked Plan compiler, `[A,B,A]` duplicate-safe deletes, BLAKE3 `--expect` verifier
-│   └── spoticli-cli/     # `spoticli` binary, forgiving parser, `robot-docs`, `capabilities`, `introspect`, `doctor`
+│   ├── spoticli-graph/   # Dead-playlist containment DAG, Shannon entropy scorer, acoustic k-means++ fallback clustering, dedupe, arc & LIS solvers
+│   ├── spoticli-tx/      # Conservation-checked Plan compiler (create/add/move/rename/split/dedupe/rm/sort/unfollow/undo), StepProgress checkpointing, BLAKE3 `--expect` verifier
+│   └── spoticli-cli/     # `spoticli` binary, forgiving parser, `robot-docs`, `capabilities`, clap `introspect`, `doctor`
 └── docs/
     └── ARCHITECTURE.md   # Deep dive into data model, 2026 Spotify API constraints, and safety proofs
 ```
@@ -70,7 +72,7 @@ cargo build --release
 cargo test --workspace
 ```
 
-### Zero-Arg Orientation (~95 Tokens, Zero Disk/Network IO)
+### Zero-Arg Orientation (~131 Words / ~290 Tokens, Zero Disk/Network IO)
 
 ```bash
 spoticli
@@ -78,18 +80,18 @@ spoticli
 
 ```text
 spoticli 0.1.0 — FrankenSuite-inspired Spotify mirror, hybrid search & safe library editor
-Setup:     spoticli auth login --client-id <id> | spoticli sync | spoticli enrich
-Start:     spoticli triage | spoticli ls [--tree] | spoticli show <pl> | spoticli items <pl>
-Search:    spoticli find "<query>" [--mode hybrid] | spoticli pack "<query>" --max-tokens 2000
-Select:    spoticli select <src> --where "<expr>" [--take N] [--limit N] [--save-as s:name]
-Audit:     spoticli audit [dead|potpourri]
-Recluster: spoticli cluster <src> [--k N] [--seeds p:a,p:b] | spoticli split <src> [--seeds ...]
-Mutate:    spoticli rm <occ...> --from <pl> | spoticli sort <pl> --by bpm|year|title|added
-Cleanup:   spoticli unfollow <pl...> [--orphans forbid|liked|allow]
-Plans:     spoticli plan ls | spoticli plan show <id> | spoticli plan apply <id> --expect <digest>
-Auth/Diag: spoticli auth status | spoticli doctor | spoticli capabilities | spoticli introspect
-Docs:      spoticli robot-docs [guide|commands|query|selectors|cluster|tx|errors|api-2026|recipes]
-Formats:   auto-TOON when piped; --robot-format toon|json|jsonl|compact|human
+Setup:    auth login --client-id <id>, sync, enrich, history import <files...>, export --dir <d>
+Inspect:  triage, ls [--tree] [--where <expr>], show <pl>, items <src>
+Select:   select <src> --where <expr> [--take N] [--limit N] [--save-as s:name]
+Search:   find "<query>" [--mode lexical|hybrid|semantic], pack "<query>" --max-tokens N
+Audit:    audit [dead|potpourri]
+Cluster:  cluster <src|c:N> [--k N] [--seeds ...] [--assign occ=g] [--label g=name], split <src|c:N>
+Build:    create <name> [--from <src>], add <src> --to <pl>, move <occ...> --from <pl> --to <pl>, rename <pl> <name>
+Edit:     dedupe <pl>, rm <occ...> --from <pl>, sort <pl> --by bpm|year|title|artist|added|arc
+Cleanup:  unfollow <pl...> [--orphans forbid|liked|allow]
+Plans:    plan {ls|show|check|apply}, run {ls|show|resume|undo}
+Diag:     auth status, doctor, capabilities, introspect [cmd], spoticli robot-docs [guide|commands|query|selectors|cluster|tx|schemas|errors|api-2026|recipes]
+Formats:  auto-TOON when piped, human on TTY; --json | --robot-format toon|json|jsonl|compact|human
 ```
 
 ### Typical Agentic Library Reorganization Loop
@@ -99,8 +101,9 @@ Formats:   auto-TOON when piped; --robot-format toon|json|jsonl|compact|human
 spoticli sync
 spoticli enrich
 
-# 1. Check mirror readiness and library counts
+# 1. Check mirror readiness and filter owned playlists
 spoticli triage
+spoticli ls --where "owned:true coverage:complete items:>=20" --limit 25
 
 # 2. Rank dead/subsumed playlists and high-entropy potpourri playlists
 spoticli audit dead
@@ -112,16 +115,26 @@ spoticli show p:37i9
 # 4. Bind all 120-132 BPM house tracks into named set `s:house` while previewing only 6 rows
 spoticli select p:37i9 --where 'bpm:120..132 tag:"french house"' --limit 6 --save-as s:house
 
-# 5. Partition into ~60-token Cluster Cards (optionally anchored to existing playlists)
-spoticli cluster p:37i9 --seeds p:jazz,p:club
+# 5. Materialize, merge, move, rename, deduplicate, or sequence playlists safely via compiled Plans
+spoticli create "Crate · House" --from s:house
+spoticli add s:house --to p:crate
+spoticli move v1/0 v1/4 --from p:a --to p:b
+spoticli rename p:a "Crate · Late Night"
+spoticli dedupe p:a --by isrc --keep oldest
+spoticli sort p:a --by arc
 
-# 6. Compile an Audition-Before-Retirement split Plan (0 source removals, 0 orphans)
-spoticli split p:37i9 --seeds p:jazz,p:club --prefix "[Split]"
+# 6. Partition a potpourri playlist into persisted `c:<run>` Cluster Cards (falls back to
+#    acoustic k-means++ if artist genres are sparse/empty), inspect, refine, and split
+spoticli cluster p:37i9 --seeds p:jazz,p:club --ask-boundary 5
+spoticli items c:1.1
+spoticli cluster c:1 --assign v1/4=2 --label 1="Late Trip-Hop"
+spoticli split c:1 --prefix "[Split]"
 
-# 7. Verify and execute with exact BLAKE3 plan digest
-spoticli plan apply p_0001 --expect b3_...
+# 7. Inspect summary (or `--full` for >200-item raw arrays) and apply with exact BLAKE3 digest
+spoticli plan show p_0001
+spoticli plan apply p_0001 --expect b3_...   # refreshes local mirror automatically
 
-# 8. Unfollow dead playlists; tracks found nowhere else go to Liked Songs first
+# 8. Unfollow dead playlists (owned or restricted/foreign); orphans go to Liked Songs first
 spoticli unfollow p:old1 p:old2 --orphans liked
 spoticli plan apply p_0002 --expect b3_...
 spoticli run undo r_0002   # compiles a plan that follows them again
@@ -131,12 +144,12 @@ spoticli run undo r_0002   # compiles a plan that follows them again
 
 1. Open the [Spotify Developer Dashboard](https://developer.spotify.com/dashboard) (requires an active Spotify Premium subscription for Development Mode).
 2. Create an app, select the Web API, and register **`http://127.0.0.1:8888/callback`** as the Redirect URI (`http://localhost` is rejected by Spotify with `INVALID_CLIENT`).
-3. Log in with the app's Client ID. `spoticli` uses PKCE, so it needs no client secret:
+3. Log in with the app's Client ID. `spoticli` uses PKCE with the 15 default Web API scopes, so it needs no client secret:
    ```bash
    spoticli auth login --client-id <your app's client id>
    ```
    It prints the authorize URL, opens it in the browser, and waits on `127.0.0.1:8888` for Spotify's redirect. Over SSH, or with the browser on another machine, open the URL anywhere, approve, and paste the `http://127.0.0.1:8888/callback?code=…` URL the browser lands on into the terminal.
-4. `spoticli auth status` and `spoticli doctor` report the login without printing tokens. The tokens live in `auth.json` in the platform data directory (mode `0600`), and `spoticli` refreshes the access token before it expires. `SPOTIFY_ACCESS_TOKEN` overrides the stored login for one command.
+4. `spoticli auth status` and `spoticli doctor` report the login without printing tokens. The tokens live in `auth.json` in the platform data directory (mode `0600`), and `spoticli` refreshes the access token proactively before expiry as well as automatically mid-run on HTTP `401`. `SPOTIFY_ACCESS_TOKEN` overrides the stored login for one command.
 
 ---
 
@@ -146,8 +159,11 @@ AI agents driving `spoticli` from Bash should start with:
 
 ```bash
 spoticli capabilities
+spoticli introspect
 spoticli robot-docs guide
+spoticli robot-docs commands
 spoticli robot-docs query
+spoticli robot-docs schemas
 spoticli robot-docs api-2026
 ```
 

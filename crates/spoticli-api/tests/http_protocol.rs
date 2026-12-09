@@ -1,11 +1,13 @@
 #![forbid(unsafe_code)]
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use serde_json::{Value, json};
 use spoticli_api::{
-    ReccoBeatsClient, RemotePlaylistItemsOutcome, SpotifyClient, parse_streaming_history_json,
+    DEFAULT_SCOPES, ReccoBeatsClient, RemotePlaylistItemsOutcome, SpotifyClient, TokenRefresher,
+    parse_streaming_history_json,
 };
 use spoticli_core::{ErrorCode, ItemKind};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -862,4 +864,222 @@ fn parse_streaming_history_json_computes_exact_plays_skips_and_ordering() {
     let err = parse_streaming_history_json("{not-an-array")
         .expect_err("malformed JSON must return EBadArg");
     assert_eq!(err.code, ErrorCode::EBadArg);
+}
+
+#[tokio::test]
+async fn token_refresh_on_401_retries_once_and_persists_across_reads_and_mutations() {
+    let (base_url, recorded) = spawn_mock_server(|_idx, req| {
+        if req.target == "/me" {
+            if req.auth.as_deref() == Some("Bearer fresh-token-1") {
+                MockResponse::ok_json(&json!({"id": "user_me", "display_name": "Listener"}))
+            } else {
+                MockResponse::json(401, "Unauthorized", &json!({"error": "expired"}))
+            }
+        } else if req.method == "POST" && req.target == "/playlists/pl_edit/items" {
+            if req.auth.as_deref() == Some("Bearer fresh-token-2") {
+                MockResponse::ok_json(&json!({"snapshot_id": "snap_after_refresh"}))
+            } else {
+                MockResponse::json(401, "Unauthorized", &json!({"error": "expired"}))
+            }
+        } else {
+            MockResponse::json(404, "Not Found", &json!({"error": "unexpected"}))
+        }
+    })
+    .await;
+
+    let refresh_calls = Arc::new(AtomicUsize::new(0));
+    let refresh_calls_cb = Arc::clone(&refresh_calls);
+    let refresher: TokenRefresher = Arc::new(move || {
+        let n = refresh_calls_cb.fetch_add(1, Ordering::SeqCst) + 1;
+        Box::pin(async move { Ok(format!("fresh-token-{n}")) })
+    });
+
+    let client = SpotifyClient::with_base_url(&base_url, "expired-token")
+        .expect("build client")
+        .with_token_refresher(refresher);
+    let cloned = client.clone();
+
+    // Read request hits 401 -> refreshes once -> succeeds with fresh-token-1.
+    let profile = client
+        .current_user()
+        .await
+        .expect("401 read should recover via refresher");
+    assert_eq!(profile.id, "user_me");
+    assert_eq!(refresh_calls.load(Ordering::SeqCst), 1);
+
+    // Subsequent read on cloned client reuses persisted fresh-token-1 with no extra refresh.
+    let profile_again = cloned
+        .current_user()
+        .await
+        .expect("cloned client should observe refreshed token");
+    assert_eq!(profile_again.id, "user_me");
+    assert_eq!(refresh_calls.load(Ordering::SeqCst), 1);
+
+    // POST mutation (Replay::RateLimitOnly) hitting 401 -> refreshes to fresh-token-2 and retries once.
+    let snap = client
+        .add_playlist_items("pl_edit", &["spotify:track:t1".to_owned()], None)
+        .await
+        .expect("401 POST mutation should refresh and retry once");
+    assert_eq!(snap.as_deref(), Some("snap_after_refresh"));
+    assert_eq!(refresh_calls.load(Ordering::SeqCst), 2);
+
+    // Subsequent POST mutation reuses persisted fresh-token-2 directly.
+    let snap_again = cloned
+        .add_playlist_items("pl_edit", &["spotify:track:t2".to_owned()], None)
+        .await
+        .expect("subsequent POST should reuse refreshed token");
+    assert_eq!(snap_again.as_deref(), Some("snap_after_refresh"));
+    assert_eq!(refresh_calls.load(Ordering::SeqCst), 2);
+
+    let reqs = recorded.lock().expect("lock recorded");
+    assert_eq!(reqs.len(), 6);
+    assert_eq!(reqs[0].method, "GET");
+    assert_eq!(reqs[0].auth.as_deref(), Some("Bearer expired-token"));
+    assert_eq!(reqs[1].method, "GET");
+    assert_eq!(reqs[1].auth.as_deref(), Some("Bearer fresh-token-1"));
+    assert_eq!(reqs[2].method, "GET");
+    assert_eq!(reqs[2].auth.as_deref(), Some("Bearer fresh-token-1"));
+    assert_eq!(reqs[3].method, "POST");
+    assert_eq!(reqs[3].auth.as_deref(), Some("Bearer fresh-token-1"));
+    assert_eq!(reqs[4].method, "POST");
+    assert_eq!(reqs[4].auth.as_deref(), Some("Bearer fresh-token-2"));
+    assert_eq!(reqs[5].method, "POST");
+    assert_eq!(reqs[5].auth.as_deref(), Some("Bearer fresh-token-2"));
+}
+
+#[tokio::test]
+async fn consecutive_401_after_refresh_does_not_loop_and_returns_eauth() {
+    let (base_url, recorded) = spawn_mock_server(|_idx, _req| {
+        MockResponse::json(401, "Unauthorized", &json!({"error": "invalid_token"}))
+    })
+    .await;
+
+    let refresh_calls = Arc::new(AtomicUsize::new(0));
+    let refresh_calls_cb = Arc::clone(&refresh_calls);
+    let refresher: TokenRefresher = Arc::new(move || {
+        refresh_calls_cb.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Ok("refreshed-but-still-rejected".to_owned()) })
+    });
+
+    let client = SpotifyClient::with_base_url(&base_url, "expired-token")
+        .expect("build client")
+        .with_token_refresher(refresher);
+
+    let err = client
+        .current_user()
+        .await
+        .expect_err("second consecutive 401 must fail with EAuth");
+    assert_eq!(err.code, ErrorCode::EAuth);
+    assert_eq!(refresh_calls.load(Ordering::SeqCst), 1);
+
+    let reqs = recorded.lock().expect("lock recorded");
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(reqs[0].auth.as_deref(), Some("Bearer expired-token"));
+    assert_eq!(
+        reqs[1].auth.as_deref(),
+        Some("Bearer refreshed-but-still-rejected")
+    );
+}
+
+#[tokio::test]
+async fn reccobeats_parses_href_with_query_fragment_trailing_slash_and_rejects_empty() {
+    let (base_url, _recorded) = spawn_mock_server(|_idx, _req| {
+        MockResponse::ok_json(&json!({"content": [
+            {
+                "href": "https://open.spotify.com/track/trk_query?si=abc&foo=bar",
+                "tempo": 120.0
+            },
+            {
+                "href": "https://open.spotify.com/track/trk_frag#frag",
+                "energy": 0.75
+            },
+            {
+                "href": "https://open.spotify.com/track/trk_both/?si=abc&foo=bar#frag",
+                "valence": 0.5
+            },
+            {
+                "href": "https://open.spotify.com/track/trk_slash/",
+                "danceability": 0.65
+            },
+            {
+                "href": "",
+                "tempo": 99.0
+            },
+            {
+                "href": "/",
+                "tempo": 99.0
+            },
+            {
+                "href": "?si=onlyquery",
+                "tempo": 99.0
+            },
+            {
+                "href": "#onlyfrag",
+                "tempo": 99.0
+            },
+            {
+                "href": null,
+                "tempo": 99.0
+            }
+        ]}))
+    })
+    .await;
+
+    let client = ReccoBeatsClient::new(&base_url).expect("build client");
+    let found = client
+        .fetch_audio_features_batch(&[
+            "trk_query".to_owned(),
+            "trk_frag".to_owned(),
+            "trk_both".to_owned(),
+            "trk_slash".to_owned(),
+        ])
+        .await
+        .expect("fetch audio features");
+
+    let ids: Vec<&str> = found.iter().map(|(id, _)| id.as_str()).collect();
+    assert_eq!(ids, vec!["trk_query", "trk_frag", "trk_both", "trk_slash"]);
+    assert!(found[0].1.tempo.is_some_and(|t| (t - 120.0).abs() < 1e-9));
+    assert!(found[1].1.energy.is_some_and(|e| (e - 0.75).abs() < 1e-9));
+    assert!(found[2].1.valence.is_some_and(|v| (v - 0.5).abs() < 1e-9));
+    assert!(
+        found[3]
+            .1
+            .danceability
+            .is_some_and(|d| (d - 0.65).abs() < 1e-9)
+    );
+}
+
+#[test]
+fn default_scopes_contains_valid_web_api_scopes_and_excludes_invalid_names() {
+    let expected = [
+        "playlist-read-private",
+        "playlist-read-collaborative",
+        "playlist-modify-private",
+        "playlist-modify-public",
+        "user-library-read",
+        "user-library-modify",
+        "user-follow-read",
+        "user-follow-modify",
+        "user-read-private",
+        "user-read-playback-state",
+        "user-modify-playback-state",
+        "user-read-currently-playing",
+        "user-read-recently-played",
+        "user-read-playback-position",
+        "user-top-read",
+    ];
+    assert_eq!(DEFAULT_SCOPES, expected);
+
+    for invalid in [
+        "playlist-read",
+        "playlist-modify",
+        "user-modify",
+        "app-remote-control",
+        "streaming",
+    ] {
+        assert!(
+            !DEFAULT_SCOPES.contains(&invalid),
+            "DEFAULT_SCOPES must not include invalid/non-Web-API scope `{invalid}`"
+        );
+    }
 }

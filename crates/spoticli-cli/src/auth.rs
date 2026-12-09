@@ -5,13 +5,15 @@
 
 use std::collections::BTreeMap;
 use std::io::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use spoticli_api::{
     AccountsClient, DEFAULT_SCOPES, PkceChallenge, RetryPolicy, SPOTIFY_ACCOUNTS_BASE_URL,
-    SPOTIFY_API_BASE_URL, SpotifyClient, TokenResponse, random_oauth_state,
+    SPOTIFY_API_BASE_URL, SpotifyClient, TokenRefresher, TokenResponse, random_oauth_state,
 };
 use spoticli_core::{ErrorCode, Result, SpotiError};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -20,6 +22,7 @@ use tokio::net::{TcpListener, TcpStream};
 pub const DEFAULT_REDIRECT_URI: &str = "http://127.0.0.1:8888/callback";
 const REFRESH_MARGIN_SECS: u64 = 60;
 const MAX_REQUEST_HEAD_BYTES: usize = 16 * 1024;
+static SAVE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoredAuth {
@@ -90,7 +93,12 @@ pub fn save(path: &Path, auth: &StoredAuth) -> Result<()> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent).map_err(io_err)?;
     }
-    let tmp = path.with_extension("json.tmp");
+    let seq = SAVE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = PathBuf::from(format!(
+        "{}.tmp.{}.{seq}",
+        path.display(),
+        std::process::id()
+    ));
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create(true).truncate(true);
     #[cfg(unix)]
@@ -146,8 +154,26 @@ pub fn live_session(auth_path: &Path, retry: RetryPolicy) -> Result<LiveSession>
         auth.apply_token(token);
         save(auth_path, &auth)?;
     }
+    let refresh_path = auth_path.to_path_buf();
+    let refresher: TokenRefresher = Arc::new(move || {
+        let path = refresh_path.clone();
+        Box::pin(async move {
+            let mut stored = load(&path)?.ok_or_else(|| {
+                SpotiError::new(ErrorCode::EAuth, "not logged in to Spotify")
+                    .with_fix("spoticli auth login --client-id <your app's client id>")
+            })?;
+            let accounts = AccountsClient::new(accounts_base_url())?;
+            let token = accounts
+                .refresh(&stored.client_id, &stored.refresh_token)
+                .await?;
+            stored.apply_token(token);
+            save(&path, &stored)?;
+            Ok(stored.access_token)
+        })
+    });
     let client = SpotifyClient::with_base_url(api_base_url(), auth.access_token.clone())?
-        .with_retry_policy(retry);
+        .with_retry_policy(retry)
+        .with_token_refresher(refresher);
     Ok(LiveSession {
         client,
         user_id: Some(auth.user_id),

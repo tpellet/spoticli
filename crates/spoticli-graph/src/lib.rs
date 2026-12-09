@@ -224,6 +224,7 @@ fn longest_increasing_subsequence_values(seq: &[usize]) -> HashSet<usize> {
 }
 
 pub fn audit_dead_playlists(store: &Store, stale_before_iso: &str) -> Result<Vec<DeadAuditRow>> {
+    let has_history = store.has_history_imported()?;
     let playlists = store.list_playlists()?;
     let liked_uris: HashSet<String> = store
         .load_liked_occurrences()?
@@ -275,14 +276,20 @@ pub fn audit_dead_playlists(store: &Store, stale_before_iso: &str) -> Result<Vec
             }
 
             let total_plays: u32 = occs.iter().map(|r| r.plays).sum();
-            if !occs.is_empty() && total_plays == 0 && flags.iter().any(|f| f == "stale") {
+            if has_history
+                && !occs.is_empty()
+                && total_plays == 0
+                && flags.iter().any(|f| f == "stale")
+            {
                 flags.push("unplayed".to_owned());
             }
 
             unique_at_risk = occs
                 .iter()
                 .filter(|r| !r.liked && r.playlist_count <= 1 && r.kind == ItemKind::Track)
-                .count();
+                .filter_map(|r| r.uri.as_deref())
+                .collect::<HashSet<&str>>()
+                .len();
 
             if let Some(my_set) = uri_sets.get(&pl.id)
                 && !my_set.is_empty()
@@ -1251,6 +1258,11 @@ impl Centroid {
     }
 }
 
+struct AcousticPoint<'a> {
+    row: &'a OccurrenceRow,
+    vec: [f64; 3],
+}
+
 fn build_tag_or_acoustic_prototypes(
     rows: &[OccurrenceRow],
     requested_k: Option<usize>,
@@ -1287,10 +1299,340 @@ fn build_tag_or_acoustic_prototypes(
             }
         }
     }
-    chosen
+
+    let covered_ids: HashSet<usize> = chosen
+        .iter()
+        .flat_map(|(_, _, ids)| ids.iter().copied())
+        .collect();
+    let mut prototypes: Vec<(String, Centroid)> = chosen
         .into_iter()
         .map(|(tag, cent, _)| (tag, cent))
-        .collect()
+        .collect();
+
+    if prototypes.len() < k {
+        let need = k - prototypes.len();
+        let existing_labels: HashSet<String> =
+            prototypes.iter().map(|(label, _)| label.clone()).collect();
+        let candidates: Vec<&OccurrenceRow> = rows
+            .iter()
+            .enumerate()
+            .filter(|(idx, row)| {
+                row.kind == ItemKind::Track
+                    && has_acoustic_feature(row)
+                    && (covered_ids.is_empty() || !covered_ids.contains(idx))
+            })
+            .map(|(_, row)| row)
+            .collect();
+
+        let acoustic = build_acoustic_prototypes(&candidates, need, &existing_labels);
+        prototypes.extend(acoustic);
+    }
+
+    prototypes
+}
+
+fn has_acoustic_feature(row: &OccurrenceRow) -> bool {
+    row.bpm.is_some_and(f64::is_finite)
+        || row.energy.is_some_and(f64::is_finite)
+        || row.valence.is_some_and(f64::is_finite)
+}
+
+fn norm_bpm_opt(bpm: Option<f64>) -> Option<f64> {
+    bpm.filter(|v| v.is_finite())
+        .map(|b| ((b - 60.0) / 120.0).clamp(0.0, 1.0))
+}
+
+fn norm_unit_opt(val: Option<f64>) -> Option<f64> {
+    val.filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 1.0))
+}
+
+fn squared_dist_3d(a: [f64; 3], b: [f64; 3]) -> f64 {
+    let d0 = a[0] - b[0];
+    let d1 = a[1] - b[1];
+    let d2 = a[2] - b[2];
+    d0 * d0 + d1 * d1 + d2 * d2
+}
+
+fn build_acoustic_prototypes(
+    candidates: &[&OccurrenceRow],
+    need: usize,
+    existing_labels: &HashSet<String>,
+) -> Vec<(String, Centroid)> {
+    if need == 0 || candidates.is_empty() {
+        return Vec::new();
+    }
+
+    let mean_bpm = mean_opt(candidates.iter().filter_map(|r| norm_bpm_opt(r.bpm))).unwrap_or(0.5);
+    let mean_energy =
+        mean_opt(candidates.iter().filter_map(|r| norm_unit_opt(r.energy))).unwrap_or(0.5);
+    let mean_valence =
+        mean_opt(candidates.iter().filter_map(|r| norm_unit_opt(r.valence))).unwrap_or(0.5);
+    let dataset_mean = [mean_bpm, mean_energy, mean_valence];
+
+    let points: Vec<AcousticPoint<'_>> = candidates
+        .iter()
+        .map(|&row| {
+            let v0 = norm_bpm_opt(row.bpm).unwrap_or(mean_bpm) + 0.0;
+            let v1 = norm_unit_opt(row.energy).unwrap_or(mean_energy) + 0.0;
+            let v2 = norm_unit_opt(row.valence).unwrap_or(mean_valence) + 0.0;
+            AcousticPoint {
+                row,
+                vec: [v0, v1, v2],
+            }
+        })
+        .collect();
+
+    let distinct_points: HashSet<[u64; 3]> = points
+        .iter()
+        .map(|p| [p.vec[0].to_bits(), p.vec[1].to_bits(), p.vec[2].to_bits()])
+        .collect();
+    let target_k = need.min(distinct_points.len());
+    if target_k == 0 {
+        return Vec::new();
+    }
+
+    // Deterministic farthest-point seeding (no RNG).
+    let Some((first_idx, _)) = points.iter().enumerate().min_by(|(a_idx, a), (b_idx, b)| {
+        let da = squared_dist_3d(a.vec, dataset_mean);
+        let db = squared_dist_3d(b.vec, dataset_mean);
+        db.total_cmp(&da)
+            .then_with(|| a.row.pos.cmp(&b.row.pos))
+            .then_with(|| a.row.occ.cmp(&b.row.occ))
+            .then_with(|| a_idx.cmp(b_idx))
+    }) else {
+        return Vec::new();
+    };
+
+    let mut centers: Vec<[f64; 3]> = Vec::with_capacity(target_k);
+    centers.push(points[first_idx].vec);
+    let mut min_dist_sq: Vec<f64> = points
+        .iter()
+        .map(|pt| squared_dist_3d(pt.vec, centers[0]))
+        .collect();
+
+    while centers.len() < target_k {
+        let Some((best_idx, _)) = points.iter().enumerate().min_by(|(a_idx, a), (b_idx, b)| {
+            min_dist_sq[*b_idx]
+                .total_cmp(&min_dist_sq[*a_idx])
+                .then_with(|| a.row.pos.cmp(&b.row.pos))
+                .then_with(|| a.row.occ.cmp(&b.row.occ))
+                .then_with(|| a_idx.cmp(b_idx))
+        }) else {
+            break;
+        };
+        if min_dist_sq[best_idx] <= 1e-6 {
+            break;
+        }
+        let next_center = points[best_idx].vec;
+        centers.push(next_center);
+        for (idx, pt) in points.iter().enumerate() {
+            let d = squared_dist_3d(pt.vec, next_center);
+            if d < min_dist_sq[idx] {
+                min_dist_sq[idx] = d;
+            }
+        }
+    }
+
+    // Deterministic Lloyd's k-means refinement (up to 10 iterations).
+    let num_centers = centers.len();
+    let mut assignments = vec![usize::MAX; points.len()];
+    for _ in 0..10 {
+        let mut changed = false;
+        for (pt_idx, pt) in points.iter().enumerate() {
+            let mut best_center = 0usize;
+            let mut best_dist = squared_dist_3d(pt.vec, centers[0]);
+            for (c_idx, &center) in centers.iter().enumerate().skip(1) {
+                let d = squared_dist_3d(pt.vec, center);
+                if d < best_dist {
+                    best_dist = d;
+                    best_center = c_idx;
+                }
+            }
+            if assignments[pt_idx] != best_center {
+                assignments[pt_idx] = best_center;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+
+        let mut sums = vec![[0.0_f64; 3]; num_centers];
+        let mut counts = vec![0usize; num_centers];
+        for (pt_idx, &c_idx) in assignments.iter().enumerate() {
+            sums[c_idx][0] += points[pt_idx].vec[0];
+            sums[c_idx][1] += points[pt_idx].vec[1];
+            sums[c_idx][2] += points[pt_idx].vec[2];
+            counts[c_idx] += 1;
+        }
+        for c_idx in 0..num_centers {
+            if counts[c_idx] > 0 {
+                let n = counts[c_idx] as f64;
+                centers[c_idx] = [sums[c_idx][0] / n, sums[c_idx][1] / n, sums[c_idx][2] / n];
+            }
+        }
+    }
+
+    // Build centroids from final non-empty clusters.
+    let mut grouped: Vec<Vec<&OccurrenceRow>> = vec![Vec::new(); num_centers];
+    for (pt_idx, &c_idx) in assignments.iter().enumerate() {
+        grouped[c_idx].push(points[pt_idx].row);
+    }
+
+    let mut acoustic_clusters: Vec<(Centroid, usize, &str)> = grouped
+        .into_iter()
+        .filter_map(|members| {
+            let min_member = members
+                .iter()
+                .min_by(|a, b| a.pos.cmp(&b.pos).then_with(|| a.occ.cmp(&b.occ)))?;
+            let cent = Centroid::from_row_refs(&members);
+            Some((cent, min_member.pos, min_member.occ.as_str()))
+        })
+        .collect();
+
+    // Sort deterministically by ascending energy, then BPM, then valence, then anchor position/occ.
+    acoustic_clusters.sort_by(|a, b| {
+        a.0.energy
+            .unwrap_or(0.5)
+            .total_cmp(&b.0.energy.unwrap_or(0.5))
+            .then_with(|| {
+                a.0.bpm
+                    .unwrap_or(120.0)
+                    .total_cmp(&b.0.bpm.unwrap_or(120.0))
+            })
+            .then_with(|| {
+                a.0.valence
+                    .unwrap_or(0.5)
+                    .total_cmp(&b.0.valence.unwrap_or(0.5))
+            })
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(b.2))
+    });
+
+    // Generate human-readable labels and deduplicate collisions deterministically.
+    let base_labels: Vec<String> = acoustic_clusters
+        .iter()
+        .map(|(cent, _, _)| describe_acoustic_centroid(cent))
+        .collect();
+
+    let mut base_counts: HashMap<&str, usize> = HashMap::new();
+    for label in &base_labels {
+        *base_counts.entry(label.as_str()).or_insert(0) += 1;
+    }
+
+    let enriched_labels: Vec<String> = acoustic_clusters
+        .iter()
+        .zip(&base_labels)
+        .map(|((cent, _, _), base)| {
+            let collides = base_counts.get(base.as_str()).copied().unwrap_or(0) > 1
+                || existing_labels.contains(base);
+            if collides {
+                disambiguate_acoustic_label(base, cent)
+            } else {
+                base.clone()
+            }
+        })
+        .collect();
+
+    let mut enriched_counts: HashMap<&str, usize> = HashMap::new();
+    for label in &enriched_labels {
+        *enriched_counts.entry(label.as_str()).or_insert(0) += 1;
+    }
+
+    let mut used_labels: HashSet<String> = existing_labels.clone();
+    let mut seq_by_label: HashMap<&str, usize> = HashMap::new();
+    let mut out = Vec::with_capacity(acoustic_clusters.len());
+    for ((cent, _, _), label) in acoustic_clusters.into_iter().zip(&enriched_labels) {
+        let needs_index = enriched_counts.get(label.as_str()).copied().unwrap_or(0) > 1
+            || used_labels.contains(label.as_str());
+        let final_label = if needs_index {
+            let seq = seq_by_label.entry(label.as_str()).or_insert(0);
+            loop {
+                *seq += 1;
+                let candidate = format!("{label} #{seq}");
+                if used_labels.insert(candidate.clone()) {
+                    break candidate;
+                }
+            }
+        } else {
+            used_labels.insert(label.clone());
+            label.clone()
+        };
+        out.push((final_label, cent));
+    }
+
+    out
+}
+
+fn describe_acoustic_centroid(cent: &Centroid) -> String {
+    let mood = match (cent.energy, cent.valence) {
+        (Some(e), Some(v)) => Some(if e < 0.35 {
+            if v >= 0.60 { "Gentle" } else { "Calm" }
+        } else if e < 0.60 {
+            if v < 0.35 { "Moody" } else { "Mellow" }
+        } else if e < 0.80 {
+            if v >= 0.50 { "Upbeat" } else { "Driving" }
+        } else if v >= 0.60 {
+            "Upbeat"
+        } else {
+            "Intense"
+        }),
+        (Some(e), None) => Some(if e < 0.35 {
+            "Calm"
+        } else if e < 0.60 {
+            "Mellow"
+        } else if e < 0.80 {
+            "Upbeat"
+        } else {
+            "Intense"
+        }),
+        (None, Some(v)) => Some(if v < 0.35 {
+            "Moody"
+        } else if v < 0.65 {
+            "Balanced"
+        } else {
+            "Bright"
+        }),
+        (None, None) => None,
+    };
+
+    match (mood, cent.bpm) {
+        (Some(m), Some(bpm)) => format!("{m} / ~{} BPM", bpm.max(0.0).round() as u32),
+        (None, Some(bpm)) => {
+            let tempo_word = if bpm < 85.0 {
+                "Slow"
+            } else if bpm < 110.0 {
+                "Midtempo"
+            } else if bpm < 135.0 {
+                "Upbeat"
+            } else {
+                "Fast"
+            };
+            format!("{tempo_word} / ~{} BPM", bpm.max(0.0).round() as u32)
+        }
+        (Some(m), None) => match (cent.energy, cent.valence) {
+            (Some(e), _) => format!("{m} / energy {:.0}%", (e.clamp(0.0, 1.0) * 100.0).round()),
+            (None, Some(v)) => {
+                format!("{m} / valence {:.0}%", (v.clamp(0.0, 1.0) * 100.0).round())
+            }
+            (None, None) => m.to_owned(),
+        },
+        (None, None) => "Acoustic".to_owned(),
+    }
+}
+
+fn disambiguate_acoustic_label(base: &str, cent: &Centroid) -> String {
+    match (cent.energy, cent.valence, cent.bpm) {
+        (Some(e), Some(v), _) => format!(
+            "{base} (E {:.0}%, V {:.0}%)",
+            (e.clamp(0.0, 1.0) * 100.0).round(),
+            (v.clamp(0.0, 1.0) * 100.0).round()
+        ),
+        (Some(e), None, _) => format!("{base} (E {:.0}%)", (e.clamp(0.0, 1.0) * 100.0).round()),
+        (None, Some(v), _) => format!("{base} (V {:.0}%)", (v.clamp(0.0, 1.0) * 100.0).round()),
+        (None, None, Some(bpm)) => format!("{base} ({bpm:.1} BPM)"),
+        (None, None, None) => base.to_owned(),
+    }
 }
 
 fn top_counts_ref<'a, I: Iterator<Item = &'a str>>(iter: I, n: usize) -> Vec<String> {

@@ -144,7 +144,6 @@ where
             Ok(resp) if resp.status().as_u16() == 429 => {
                 throttle.slow_down();
                 let wait = parse_retry_after(&resp).unwrap_or_else(|| backoff_secs(attempt));
-                throttle.pause(Duration::from_secs(wait));
                 if !can_retry || wait > retry.max_wait_secs {
                     return Err(SpotiError::new(
                         ErrorCode::ERateLimited,
@@ -179,7 +178,7 @@ where
         };
         throttle.pause(Duration::from_secs(wait_secs));
         attempt += 1;
-        if wait_secs >= 2 && std::io::IsTerminal::is_terminal(&std::io::stderr()) {
+        if wait_secs >= 2 {
             eprintln!(
                 "spoticli: {upstream} {reason} during {context}; waiting {wait_secs}s (retry {attempt}/{})",
                 retry.max_retries
@@ -211,9 +210,14 @@ pub const DEFAULT_SCOPES: &[&str] = &[
     "playlist-modify-public",
     "user-library-read",
     "user-library-modify",
+    "user-follow-read",
+    "user-follow-modify",
+    "user-read-private",
     "user-read-playback-state",
     "user-modify-playback-state",
+    "user-read-currently-playing",
     "user-read-recently-played",
+    "user-read-playback-position",
     "user-top-read",
 ];
 
@@ -427,14 +431,36 @@ fn url_encode(raw: &str) -> String {
     out
 }
 
-#[derive(Debug, Clone)]
+/// Async future returned by a [`TokenRefresher`] callback to obtain a fresh OAuth access token.
+pub type TokenRefreshFuture =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<String>> + Send>>;
+
+/// Callback invoked by [`SpotifyClient`] to refresh the bearer token after an HTTP `401`.
+pub type TokenRefresher = std::sync::Arc<dyn Fn() -> TokenRefreshFuture + Send + Sync>;
+
+#[derive(Clone)]
 pub struct SpotifyClient {
     http: reqwest::Client,
     base_url: String,
-    access_token: String,
+    access_token: std::sync::Arc<std::sync::RwLock<String>>,
+    refresher: Option<TokenRefresher>,
+    refresh_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
     retry: RetryPolicy,
     /// Shared by clones: Spotify limits the app, not one client value.
     throttle: std::sync::Arc<Throttle>,
+}
+
+impl std::fmt::Debug for SpotifyClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SpotifyClient")
+            .field("http", &self.http)
+            .field("base_url", &self.base_url)
+            .field("access_token", &"<redacted>")
+            .field("has_refresher", &self.refresher.is_some())
+            .field("retry", &self.retry)
+            .field("throttle", &self.throttle)
+            .finish_non_exhaustive()
+    }
 }
 
 /// `GET /me` profile (Development Mode keeps `id` and `display_name`).
@@ -742,7 +768,9 @@ impl SpotifyClient {
         Ok(Self {
             http: build_http_client()?,
             base_url: base_url.into().trim_end_matches('/').to_owned(),
-            access_token: access_token.into(),
+            access_token: std::sync::Arc::new(std::sync::RwLock::new(access_token.into())),
+            refresher: None,
+            refresh_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
             retry: RetryPolicy::FAIL_FAST,
             throttle: std::sync::Arc::default(),
         })
@@ -752,6 +780,26 @@ impl SpotifyClient {
     pub fn with_retry_policy(mut self, retry: RetryPolicy) -> Self {
         self.retry = retry;
         self
+    }
+
+    #[must_use]
+    pub fn with_token_refresher(mut self, refresher: TokenRefresher) -> Self {
+        self.refresher = Some(refresher);
+        self
+    }
+
+    fn current_token(&self) -> String {
+        self.access_token
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn set_token(&self, token: String) {
+        *self
+            .access_token
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = token;
     }
 
     /// Returns the authenticated user's profile via `GET /me`.
@@ -1138,15 +1186,46 @@ impl SpotifyClient {
     where
         F: FnMut() -> reqwest::RequestBuilder,
     {
-        send_paced(
+        let mut last_token = String::new();
+        let resp = send_paced(
             &self.throttle,
             self.retry,
             "Spotify",
             context,
             replay,
-            || build_req().bearer_auth(&self.access_token),
+            || {
+                last_token = self.current_token();
+                build_req().bearer_auth(&last_token)
+            },
         )
-        .await
+        .await?;
+
+        if resp.status().as_u16() == 401
+            && let Some(refresher) = &self.refresher
+        {
+            let _ = resp.bytes().await;
+            {
+                let _guard = self.refresh_lock.lock().await;
+                if self.current_token() == last_token {
+                    let fresh = refresher().await?;
+                    self.set_token(fresh);
+                }
+            }
+            return send_paced(
+                &self.throttle,
+                self.retry,
+                "Spotify",
+                context,
+                replay,
+                || {
+                    let token = self.current_token();
+                    build_req().bearer_auth(&token)
+                },
+            )
+            .await;
+        }
+
+        Ok(resp)
     }
 
     async fn ensure_success(resp: reqwest::Response) -> Result<()> {
@@ -1395,7 +1474,7 @@ impl ReccoBeatsClient {
             .content
             .into_iter()
             .filter_map(|item| {
-                let tid = item.href.as_deref()?.rsplit('/').next()?.to_owned();
+                let tid = extract_spotify_track_id_from_href(item.href.as_deref()?)?;
                 Some((
                     tid,
                     AudioFeatures {
@@ -1410,6 +1489,12 @@ impl ReccoBeatsClient {
             })
             .collect())
     }
+}
+
+fn extract_spotify_track_id_from_href(href: &str) -> Option<String> {
+    let base = href.split(['?', '#']).next()?.trim().trim_end_matches('/');
+    let tid = base.rsplit('/').next()?.trim();
+    (!tid.is_empty()).then(|| tid.to_owned())
 }
 
 #[cfg(test)]

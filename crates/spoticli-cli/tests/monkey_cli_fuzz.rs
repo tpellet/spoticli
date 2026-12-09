@@ -815,6 +815,277 @@ fn jsonl_begin_rows_end_count_matches_rows() {
     }
 }
 
+#[test]
+fn introspect_returns_real_command_schemas_aliases_and_all_21_error_codes() {
+    let db = seed_adversarial_mirror("introspect");
+    let db_s = db.to_str().expect("utf8 test path");
+
+    // 1. introspect sort -> name == "sort", args containing "by", non-empty examples
+    let sort_out = run_from_iter(["spoticli", "--db", db_s, "--json", "introspect", "sort"]);
+    assert_eq!(sort_out.exit_code, 0, "stderr: {}", sort_out.stderr);
+    let sort_val: Value = serde_json::from_str(&sort_out.stdout).expect("introspect sort json");
+    assert_eq!(sort_val["data"]["name"], "sort");
+    let sort_args = sort_val["data"]["args"].as_array().expect("sort args");
+    assert!(
+        sort_args
+            .iter()
+            .any(|a| a["id"] == "by" && a["long"] == "by"),
+        "expected `by` arg in introspect sort: {sort_args:?}"
+    );
+    let sort_examples = sort_val["data"]["examples"]
+        .as_array()
+        .expect("sort examples");
+    assert!(
+        !sort_examples.is_empty(),
+        "expected non-empty sort examples"
+    );
+    assert!(
+        sort_examples
+            .iter()
+            .any(|e| e.as_str().is_some_and(|s| s.contains("spoticli sort")))
+    );
+
+    // 2. introspect plan -> includes nested subcommands (ls, show, check, apply)
+    let plan_out = run_from_iter(["spoticli", "--db", db_s, "--json", "introspect", "plan"]);
+    assert_eq!(plan_out.exit_code, 0, "stderr: {}", plan_out.stderr);
+    let plan_val: Value = serde_json::from_str(&plan_out.stdout).expect("introspect plan json");
+    assert_eq!(plan_val["data"]["name"], "plan");
+    let plan_subs: Vec<&str> = plan_val["data"]["subcommands"]
+        .as_array()
+        .expect("plan subcommands")
+        .iter()
+        .filter_map(|s| s["name"].as_str())
+        .collect();
+    for expected_sub in ["ls", "show", "check", "apply"] {
+        assert!(
+            plan_subs.contains(&expected_sub),
+            "missing nested subcommand `{expected_sub}` in {plan_subs:?}"
+        );
+    }
+
+    // 3. introspect status -> resolves alias to "triage"
+    let status_out = run_from_iter(["spoticli", "--db", db_s, "--json", "introspect", "status"]);
+    assert_eq!(status_out.exit_code, 0, "stderr: {}", status_out.stderr);
+    let status_val: Value =
+        serde_json::from_str(&status_out.stdout).expect("introspect status json");
+    assert_eq!(status_val["data"]["name"], "triage");
+
+    // 4. introspect nonexistent_cmd -> exit 3 (E_NOT_FOUND) with candidates
+    let missing_out = run_from_iter([
+        "spoticli",
+        "--db",
+        db_s,
+        "--json",
+        "introspect",
+        "nonexistent_cmd",
+    ]);
+    assert_eq!(missing_out.exit_code, 3);
+    assert!(missing_out.stdout.is_empty());
+    let missing_err: Value =
+        serde_json::from_str(&missing_out.stderr).expect("introspect error json");
+    assert_eq!(missing_err["error"]["code"], "E_NOT_FOUND");
+    assert_eq!(missing_err["error"]["exit"], 3);
+    let candidates = missing_err["error"]["candidates"]
+        .as_array()
+        .expect("candidates array");
+    assert!(!candidates.is_empty(), "expected non-empty candidates");
+
+    // 5. introspect (no arg) -> all 29 commands and all 21 ErrorCodes with exit codes
+    let all_out = run_from_iter(["spoticli", "--db", db_s, "--json", "introspect"]);
+    assert_eq!(all_out.exit_code, 0, "stderr: {}", all_out.stderr);
+    let all_val: Value = serde_json::from_str(&all_out.stdout).expect("introspect all json");
+    let commands = all_val["data"]["commands"].as_array().expect("commands");
+    assert_eq!(
+        commands.len(),
+        29,
+        "expected 29 commands, got {}",
+        commands.len()
+    );
+    let error_codes = all_val["data"]["error_codes"]
+        .as_array()
+        .expect("error_codes");
+    assert_eq!(
+        error_codes.len(),
+        21,
+        "expected 21 error codes, got {}",
+        error_codes.len()
+    );
+    let mut seen_codes = std::collections::HashSet::new();
+    for ec in error_codes {
+        let code = ec["code"].as_str().expect("error code str");
+        let exit = ec["exit"].as_i64().expect("error exit code");
+        assert!(
+            code.starts_with("E_"),
+            "expected E_* error code, got {code}"
+        );
+        assert!((1..=9).contains(&exit), "unexpected exit {exit} for {code}");
+        assert!(ec["retryable"].is_boolean());
+        assert!(seen_codes.insert(code.to_owned()), "duplicate code {code}");
+    }
+    assert_eq!(seen_codes.len(), 21);
+
+    // 6. robot-docs schemas -> topic == "schemas", documents ResponseEnvelope/ErrorEnvelope/CompiledPlan, distinct from api-2026
+    let schemas_out = run_from_iter(["spoticli", "--db", db_s, "--json", "robot-docs", "schemas"]);
+    assert_eq!(schemas_out.exit_code, 0, "stderr: {}", schemas_out.stderr);
+    let schemas_val: Value =
+        serde_json::from_str(&schemas_out.stdout).expect("robot-docs schemas json");
+    assert_eq!(schemas_val["data"]["topic"], "schemas");
+    let schemas_text = serde_json::to_string(&schemas_val["data"]).expect("serialize schemas");
+    for needle in ["ResponseEnvelope", "ErrorEnvelope", "CompiledPlan"] {
+        assert!(
+            schemas_text.contains(needle),
+            "robot-docs schemas missing `{needle}`: {schemas_text}"
+        );
+    }
+
+    let api_out = run_from_iter(["spoticli", "--db", db_s, "--json", "robot-docs", "api-2026"]);
+    assert_eq!(api_out.exit_code, 0, "stderr: {}", api_out.stderr);
+    let api_val: Value = serde_json::from_str(&api_out.stdout).expect("robot-docs api-2026 json");
+    assert_eq!(api_val["data"]["topic"], "api-2026");
+    assert_ne!(schemas_val["data"]["summary"], api_val["data"]["summary"]);
+    assert_ne!(schemas_val["data"]["sections"], api_val["data"]["sections"]);
+}
+
+#[test]
+fn forgiving_nested_flag_normalization_command_specific_examples_and_clean_json_stderr() {
+    let db = seed_adversarial_mirror("forgiving_nested");
+    let db_s = db.to_str().expect("utf8 test path");
+
+    // 1. `audit --dead` normalizes to `audit dead` with W_NORMALIZED and exits 0
+    let audit_dead = run_from_iter(["spoticli", "--db", db_s, "--json", "audit", "--dead"]);
+    assert_eq!(audit_dead.exit_code, 0, "stderr: {}", audit_dead.stderr);
+    assert!(audit_dead.stderr.contains("W_NORMALIZED"));
+    assert!(audit_dead.stderr.contains("audit dead"));
+    let audit_val: Value = serde_json::from_str(&audit_dead.stdout).expect("audit dead json");
+    assert_eq!(audit_val["meta"]["kind"], "audit.dead");
+
+    // 2. `sort p:alpha --order title` normalizes to `--by title` and exits 0
+    let sort_order = run_from_iter([
+        "spoticli", "--db", db_s, "--json", "sort", "p:alpha", "--order", "title",
+    ]);
+    assert_eq!(sort_order.exit_code, 0, "stderr: {}", sort_order.stderr);
+    assert!(sort_order.stderr.contains("W_NORMALIZED"));
+    assert!(sort_order.stderr.contains("--by"));
+    let sort_val: Value = serde_json::from_str(&sort_order.stdout).expect("sort order json");
+    assert_eq!(sort_val["meta"]["kind"], "plan.compiled");
+
+    // 3. `plan lst` normalizes to `plan ls` and exits 0
+    let plan_lst = run_from_iter(["spoticli", "--db", db_s, "--json", "plan", "lst"]);
+    assert_eq!(plan_lst.exit_code, 0, "stderr: {}", plan_lst.stderr);
+    assert!(plan_lst.stderr.contains("W_NORMALIZED"));
+    assert!(plan_lst.stderr.contains("plan ls"));
+    let plan_ls_val: Value = serde_json::from_str(&plan_lst.stdout).expect("plan lst json");
+    assert_eq!(plan_ls_val["meta"]["kind"], "plan.list");
+
+    // 4. `playlist unfollow p:alpha --orphans allow` normalizes to `unfollow` and exits 0
+    let pl_unfollow = run_from_iter([
+        "spoticli",
+        "--db",
+        db_s,
+        "--json",
+        "playlist",
+        "unfollow",
+        "p:alpha",
+        "--orphans",
+        "allow",
+    ]);
+    assert_eq!(pl_unfollow.exit_code, 0, "stderr: {}", pl_unfollow.stderr);
+    assert!(pl_unfollow.stderr.contains("W_NORMALIZED"));
+    assert!(pl_unfollow.stderr.contains("unfollow"));
+    let unfollow_val: Value =
+        serde_json::from_str(&pl_unfollow.stdout).expect("playlist unfollow json");
+    assert_eq!(unfollow_val["meta"]["kind"], "plan.compiled");
+
+    // 5. `--auth-file /tmp/fake-auth.json triage` exits 0 (does not misparse path as command)
+    let auth_triage = run_from_iter([
+        "spoticli",
+        "--auth-file",
+        "/tmp/fake-auth.json",
+        "--db",
+        db_s,
+        "--json",
+        "triage",
+    ]);
+    assert_eq!(auth_triage.exit_code, 0, "stderr: {}", auth_triage.stderr);
+    assert!(!auth_triage.stderr.contains("W_NORMALIZED"));
+    let triage_val: Value =
+        serde_json::from_str(&auth_triage.stdout).expect("auth-file triage json");
+    assert_eq!(triage_val["meta"]["kind"], "triage");
+
+    // 6. `sort p:alpha --bogus` fails with exit 2 and examples contain `spoticli sort` (NOT generic triage/select)
+    let bogus_sort = run_from_iter([
+        "spoticli", "--db", db_s, "--json", "sort", "p:alpha", "--bogus",
+    ]);
+    assert_eq!(bogus_sort.exit_code, 2);
+    assert!(bogus_sort.stdout.is_empty());
+    let bogus_err: Value =
+        serde_json::from_str(&bogus_sort.stderr).expect("sort --bogus error json");
+    assert_eq!(bogus_err["error"]["code"], "E_BAD_ARG");
+    assert_eq!(bogus_err["error"]["exit"], 2);
+    let examples = bogus_err["error"]["examples"]
+        .as_array()
+        .expect("sort error examples");
+    assert!(!examples.is_empty(), "expected non-empty sort examples");
+    assert!(
+        examples
+            .iter()
+            .any(|e| e.as_str().is_some_and(|s| s.contains("spoticli sort"))),
+        "expected `spoticli sort` example, got: {examples:?}"
+    );
+    assert!(
+        !examples.iter().any(|e| {
+            e.as_str()
+                .is_some_and(|s| s.contains("spoticli triage") || s.contains("spoticli select"))
+        }),
+        "expected command-specific examples, not generic triage/select: {examples:?}"
+    );
+
+    // 7. `completely_unrelated_xyz` fails with E_UNKNOWN_CMD and fix == "spoticli robot-docs commands"
+    let unknown_cmd = run_from_iter([
+        "spoticli",
+        "--db",
+        db_s,
+        "--json",
+        "completely_unrelated_xyz",
+    ]);
+    assert_eq!(unknown_cmd.exit_code, 2);
+    assert!(unknown_cmd.stdout.is_empty());
+    let unknown_err: Value =
+        serde_json::from_str(&unknown_cmd.stderr).expect("unknown cmd error json");
+    assert_eq!(unknown_err["error"]["code"], "E_UNKNOWN_CMD");
+    assert_eq!(unknown_err["error"]["exit"], 2);
+    assert_eq!(unknown_err["error"]["fix"], "spoticli robot-docs commands");
+
+    // 8. `--json search "((unclosed"` (normalized alias + query error) writes 100% valid JSON on stderr
+    //    with both `"error"` AND `"warnings"` inside the JSON object (no plain-text prefix!)
+    let alias_err_out = run_from_iter(["spoticli", "--db", db_s, "--json", "search", "((unclosed"]);
+    assert_eq!(alias_err_out.exit_code, 2);
+    assert!(alias_err_out.stdout.is_empty());
+    assert!(
+        alias_err_out.stderr.trim_start().starts_with('{'),
+        "stderr must start with JSON object (no plain-text warning prefix), got:\n{}",
+        alias_err_out.stderr
+    );
+    let alias_err: Value = serde_json::from_str(&alias_err_out.stderr).unwrap_or_else(|e| {
+        panic!(
+            "stderr was not 100% valid JSON ({e}):\n{}",
+            alias_err_out.stderr
+        )
+    });
+    assert_eq!(alias_err["error"]["code"], "E_BAD_ARG");
+    assert_eq!(alias_err["error"]["exit"], 2);
+    let warns = alias_err["warnings"]
+        .as_array()
+        .expect("warnings array inside JSON error payload");
+    assert!(
+        warns.iter().any(|w| {
+            w.as_str()
+                .is_some_and(|s| s.contains("W_NORMALIZED") && s.contains("search"))
+        }),
+        "expected W_NORMALIZED warning for `search` inside JSON payload, got: {warns:?}"
+    );
+}
+
 fn assert_jsonl_array(text: &str, context: &str) {
     let lines: Vec<Value> = text
         .lines()

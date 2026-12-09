@@ -42,6 +42,22 @@ pub enum PlanStep {
         uris: Vec<String>,
         api_batches: usize,
     },
+    AppendItemsToPlaylist {
+        playlist_id: String,
+        expected_snapshot: Option<String>,
+        base_len: usize,
+        uris: Vec<String>,
+        api_batches: usize,
+    },
+    UpdatePlaylistDetails {
+        playlist_id: String,
+        name: Option<String>,
+        description: Option<String>,
+        public: Option<bool>,
+        prev_name: Option<String>,
+        prev_description: Option<String>,
+        prev_public: Option<bool>,
+    },
     SaveToLiked {
         uris: Vec<String>,
         api_batches: usize,
@@ -153,6 +169,349 @@ pub fn compile_split_plan(
     }
 }
 
+fn collect_addable_uris(rows: &[OccurrenceRow]) -> Vec<String> {
+    rows.iter()
+        .filter(|r| matches!(r.kind, ItemKind::Track | ItemKind::Episode))
+        .filter_map(|r| r.uri.as_deref())
+        .filter(|u| !u.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Compiles a plan that creates a new playlist, optionally populates it with track/episode URIs,
+/// and optionally updates its description and/or public visibility.
+pub fn compile_create_playlist_plan(
+    plan_id: &str,
+    name: &str,
+    description: Option<&str>,
+    public: bool,
+    source_label: &str,
+    rows: &[OccurrenceRow],
+) -> Result<CompiledPlan> {
+    let trimmed_name = name.trim();
+    if trimmed_name.is_empty() {
+        return Err(SpotiError::new(
+            ErrorCode::EBadArg,
+            "playlist name must not be empty",
+        ));
+    }
+
+    let mut steps = Vec::new();
+    let mut estimated_calls = 0usize;
+    let temp_ref = "new:c0".to_owned();
+    let idempotency_marker = format!("[spoticli-plan:{plan_id}-c0]");
+    steps.push(PlanStep::CreatePrivatePlaylist {
+        temp_ref: temp_ref.clone(),
+        name: trimmed_name.to_owned(),
+        idempotency_marker,
+    });
+    estimated_calls += 1;
+
+    let uris = collect_addable_uris(rows);
+    let assigned_occurrences = uris.len();
+    let local_preserved = rows.iter().filter(|r| r.kind == ItemKind::Local).count();
+    if !uris.is_empty() {
+        let api_batches = uris.len().div_ceil(PLAYLIST_ITEMS_WRITE_LIMIT);
+        estimated_calls += api_batches * 2;
+        steps.push(PlanStep::AddItemsAndVerify {
+            target: temp_ref.clone(),
+            uris,
+            api_batches,
+        });
+    }
+
+    if description.is_some_and(|d| !d.is_empty()) || public {
+        estimated_calls += 1;
+        steps.push(PlanStep::UpdatePlaylistDetails {
+            playlist_id: temp_ref,
+            name: None,
+            description: description.map(str::to_owned),
+            public: public.then_some(true),
+            prev_name: None,
+            prev_description: Some(String::new()),
+            prev_public: Some(false),
+        });
+    }
+
+    let accounting = ConservationAccounting {
+        input_occurrences: rows.len(),
+        assigned_occurrences,
+        held_in_source: rows.len().saturating_sub(assigned_occurrences),
+        source_removals: 0,
+        orphaned_tracks: 0,
+        local_preserved,
+        estimated_api_calls: estimated_calls,
+    };
+    let digest = PlanDigest::compute(&(&steps, &accounting)).0;
+
+    Ok(CompiledPlan {
+        plan_id: plan_id.to_owned(),
+        digest,
+        risk: "create_playlist".to_owned(),
+        source: source_label.to_owned(),
+        accounting,
+        steps,
+    })
+}
+
+/// Compiles an additive plan that appends track/episode URIs to an existing playlist with
+/// snapshot-guarded, crash-resumable readback verification.
+pub fn compile_add_items_plan(
+    plan_id: &str,
+    target: &PlaylistRecord,
+    target_current_len: usize,
+    source_label: &str,
+    rows: &[OccurrenceRow],
+) -> Result<CompiledPlan> {
+    let uris = collect_addable_uris(rows);
+    if uris.is_empty() {
+        return Err(SpotiError::new(
+            ErrorCode::EBadArg,
+            "no addable track or episode URIs in source",
+        ));
+    }
+
+    let assigned_occurrences = uris.len();
+    let local_preserved = rows.iter().filter(|r| r.kind == ItemKind::Local).count();
+    let api_batches = uris.len().div_ceil(PLAYLIST_ITEMS_WRITE_LIMIT);
+    let estimated_calls = api_batches * 2;
+    let steps = vec![PlanStep::AppendItemsToPlaylist {
+        playlist_id: target.id.clone(),
+        expected_snapshot: target.snapshot_id.clone(),
+        base_len: target_current_len,
+        uris,
+        api_batches,
+    }];
+
+    let accounting = ConservationAccounting {
+        input_occurrences: rows.len(),
+        assigned_occurrences,
+        held_in_source: rows.len().saturating_sub(assigned_occurrences),
+        source_removals: 0,
+        orphaned_tracks: 0,
+        local_preserved,
+        estimated_api_calls: estimated_calls,
+    };
+    let digest = PlanDigest::compute(&(&steps, &accounting)).0;
+
+    Ok(CompiledPlan {
+        plan_id: plan_id.to_owned(),
+        digest,
+        risk: "additive_add".to_owned(),
+        source: source_label.to_owned(),
+        accounting,
+        steps,
+    })
+}
+
+/// Compiles a zero-orphan move plan from `source` to `target`:
+/// copies & verifies items into `target` FIRST (`AppendItemsToPlaylist`), then removes the moved
+/// URIs from `source` (`DeleteUriFromPlaylist`) and reinserts any surviving duplicate occurrences
+/// at their exact post-removal indices (`ReinsertSurvivedDuplicates`).
+pub fn compile_move_items_plan<S: std::hash::BuildHasher>(
+    plan_id: &str,
+    source: &PlaylistRecord,
+    source_all_occs: &[OccurrenceRow],
+    move_occ_ids: &HashSet<String, S>,
+    target: &PlaylistRecord,
+    target_current_len: usize,
+) -> Result<CompiledPlan> {
+    if source.id == target.id {
+        return Err(SpotiError::new(
+            ErrorCode::EBadArg,
+            format!(
+                "source and target playlist are identical (`{}`)",
+                source.short_ref
+            ),
+        ));
+    }
+    if move_occ_ids.is_empty() {
+        return Err(SpotiError::new(
+            ErrorCode::EBadArg,
+            "move requires at least one occurrence ID",
+        ));
+    }
+
+    let known_occs: HashSet<&str> = source_all_occs.iter().map(|r| r.occ.as_str()).collect();
+    if let Some(missing) = move_occ_ids
+        .iter()
+        .filter(|id| !known_occs.contains(id.as_str()))
+        .min()
+    {
+        return Err(SpotiError::new(
+            ErrorCode::ENotFound,
+            format!(
+                "occurrence `{missing}` not found in playlist `{}`",
+                source.short_ref
+            ),
+        ));
+    }
+
+    let mut append_uris: Vec<String> = Vec::new();
+    let mut to_delete_uris: HashSet<String> = HashSet::new();
+
+    for row in source_all_occs {
+        if !move_occ_ids.contains(&row.occ) {
+            continue;
+        }
+        if row.kind == ItemKind::Local {
+            return Err(SpotiError::new(
+                ErrorCode::ELocalUnrepresentable,
+                format!(
+                    "occurrence `{}` is a `spotify:local:` item that the Web API cannot address or restore",
+                    row.occ
+                ),
+            ));
+        }
+        if matches!(row.kind, ItemKind::Track | ItemKind::Episode)
+            && let Some(uri) = row.uri.as_deref().filter(|u| !u.is_empty())
+        {
+            append_uris.push(uri.to_owned());
+            to_delete_uris.insert(uri.to_owned());
+        }
+    }
+
+    if append_uris.is_empty() {
+        return Err(SpotiError::new(
+            ErrorCode::EBadArg,
+            "no movable track or episode URIs in selection",
+        ));
+    }
+
+    let mut survived_dups: Vec<(usize, String)> = Vec::new();
+    let mut final_index = 0usize;
+    for row in source_all_occs {
+        let is_moved_and_deleted = move_occ_ids.contains(&row.occ)
+            && matches!(row.kind, ItemKind::Track | ItemKind::Episode)
+            && row.uri.as_deref().is_some_and(|u| !u.is_empty());
+        if is_moved_and_deleted {
+            continue;
+        }
+        if let Some(uri) = row.uri.as_deref().filter(|u| !u.is_empty())
+            && to_delete_uris.contains(uri)
+        {
+            survived_dups.push((final_index, uri.to_owned()));
+        }
+        final_index += 1;
+    }
+
+    let moved_count = append_uris.len();
+    let mut steps = Vec::new();
+    let mut calls = 0usize;
+
+    let append_batches = append_uris.len().div_ceil(PLAYLIST_ITEMS_WRITE_LIMIT);
+    calls += append_batches * 2;
+    steps.push(PlanStep::AppendItemsToPlaylist {
+        playlist_id: target.id.clone(),
+        expected_snapshot: target.snapshot_id.clone(),
+        base_len: target_current_len,
+        uris: append_uris,
+        api_batches: append_batches,
+    });
+
+    let mut sorted_delete_uris: Vec<String> = to_delete_uris.into_iter().collect();
+    sorted_delete_uris.sort();
+    calls += sorted_delete_uris
+        .len()
+        .div_ceil(PLAYLIST_ITEMS_WRITE_LIMIT);
+    steps.push(PlanStep::DeleteUriFromPlaylist {
+        playlist_id: source.id.clone(),
+        expected_snapshot: source.snapshot_id.clone(),
+        uris: sorted_delete_uris,
+    });
+
+    if !survived_dups.is_empty() {
+        calls += survived_dups.len();
+        steps.push(PlanStep::ReinsertSurvivedDuplicates {
+            playlist_id: source.id.clone(),
+            items: survived_dups,
+        });
+    }
+
+    let accounting = ConservationAccounting {
+        input_occurrences: source_all_occs.len(),
+        assigned_occurrences: moved_count,
+        held_in_source: source_all_occs.len().saturating_sub(moved_count),
+        source_removals: moved_count,
+        orphaned_tracks: 0,
+        local_preserved: source_all_occs
+            .iter()
+            .filter(|r| r.kind == ItemKind::Local)
+            .count(),
+        estimated_api_calls: calls,
+    };
+    let digest = PlanDigest::compute(&(&steps, &accounting)).0;
+
+    Ok(CompiledPlan {
+        plan_id: plan_id.to_owned(),
+        digest,
+        risk: "move_items".to_owned(),
+        source: source.short_ref.clone(),
+        accounting,
+        steps,
+    })
+}
+
+/// Compiles a metadata-update plan for a playlist (name, description, and/or public visibility),
+/// recording previous values so `compile_undo_plan` can restore them cleanly.
+pub fn compile_rename_playlist_plan(
+    plan_id: &str,
+    playlist: &PlaylistRecord,
+    new_name: Option<&str>,
+    new_description: Option<&str>,
+    new_public: Option<bool>,
+) -> Result<CompiledPlan> {
+    if new_name.is_none() && new_description.is_none() && new_public.is_none() {
+        return Err(SpotiError::new(
+            ErrorCode::EBadArg,
+            "rename requires at least one of name, description, or public visibility",
+        ));
+    }
+    let normalized_name = match new_name {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(SpotiError::new(
+                    ErrorCode::EBadArg,
+                    "playlist name must not be empty",
+                ));
+            }
+            Some(trimmed.to_owned())
+        }
+        None => None,
+    };
+
+    let steps = vec![PlanStep::UpdatePlaylistDetails {
+        playlist_id: playlist.id.clone(),
+        name: normalized_name,
+        description: new_description.map(str::to_owned),
+        public: new_public,
+        prev_name: Some(playlist.name.clone()),
+        prev_description: Some(playlist.description.clone()),
+        prev_public: playlist.public,
+    }];
+    let item_count = playlist.item_count.unwrap_or(0);
+    let accounting = ConservationAccounting {
+        input_occurrences: item_count,
+        assigned_occurrences: 0,
+        held_in_source: item_count,
+        source_removals: 0,
+        orphaned_tracks: 0,
+        local_preserved: 0,
+        estimated_api_calls: 1,
+    };
+    let digest = PlanDigest::compute(&(&steps, &accounting)).0;
+
+    Ok(CompiledPlan {
+        plan_id: plan_id.to_owned(),
+        digest,
+        risk: "rename".to_owned(),
+        source: playlist.short_ref.clone(),
+        accounting,
+        steps,
+    })
+}
+
 /// Compiles an occurrence-accurate removal plan on `[A, B, A]` playlists:
 /// - Enforces Conservation of Music (`E_WOULD_ORPHAN`) when removing the last copy of a track.
 /// - Because Spotify's `DELETE /playlists/{id}/items` deletes *all* occurrences of a URI,
@@ -165,6 +524,21 @@ pub fn compile_remove_occurrences_plan<S: std::hash::BuildHasher>(
     remove_occ_ids: &HashSet<String, S>,
     orphan_policy: OrphanPolicy,
 ) -> Result<CompiledPlan> {
+    let known_occs: HashSet<&str> = all_occurrences.iter().map(|r| r.occ.as_str()).collect();
+    if let Some(missing) = remove_occ_ids
+        .iter()
+        .filter(|id| !known_occs.contains(id.as_str()))
+        .min()
+    {
+        return Err(SpotiError::new(
+            ErrorCode::ENotFound,
+            format!(
+                "occurrence `{missing}` not found in playlist `{}`",
+                playlist.short_ref
+            ),
+        ));
+    }
+
     let mut to_remove_uris: HashSet<String> = HashSet::new();
     let mut orphan_uris: Vec<String> = Vec::new();
     let mut removed_count = 0usize;
@@ -182,19 +556,19 @@ pub fn compile_remove_occurrences_plan<S: std::hash::BuildHasher>(
                 ),
             ));
         }
-        if let Some(uri) = &row.uri {
+        if let Some(uri) = row.uri.as_deref().filter(|u| !u.is_empty()) {
             removed_count += 1;
-            to_remove_uris.insert(uri.clone());
+            to_remove_uris.insert(uri.to_owned());
 
             let remaining_same_pl = all_occurrences.iter().any(|other| {
-                !remove_occ_ids.contains(&other.occ) && other.uri.as_ref() == Some(uri)
+                !remove_occ_ids.contains(&other.occ) && other.uri.as_deref() == Some(uri)
             });
             if !remaining_same_pl
                 && !row.liked
                 && row.playlist_count <= 1
-                && !orphan_uris.contains(uri)
+                && !orphan_uris.iter().any(|u| u == uri)
             {
-                orphan_uris.push(uri.clone());
+                orphan_uris.push(uri.to_owned());
             }
         }
     }
@@ -222,39 +596,40 @@ pub fn compile_remove_occurrences_plan<S: std::hash::BuildHasher>(
         });
     }
 
-    // Detect surviving duplicate occurrences whose URI is in `to_remove_uris`.
-    let mut survived_dups: Vec<(usize, String)> = Vec::new();
-    let mut final_index = 0usize;
-    for row in all_occurrences {
-        if remove_occ_ids.contains(&row.occ) {
-            continue;
+    if !to_remove_uris.is_empty() {
+        // Detect surviving duplicate occurrences whose URI is in `to_remove_uris`.
+        let mut survived_dups: Vec<(usize, String)> = Vec::new();
+        let mut final_index = 0usize;
+        for row in all_occurrences {
+            let is_removed = remove_occ_ids.contains(&row.occ)
+                && row.uri.as_deref().is_some_and(|u| !u.is_empty());
+            if is_removed {
+                continue;
+            }
+            if let Some(uri) = row.uri.as_deref().filter(|u| !u.is_empty())
+                && to_remove_uris.contains(uri)
+            {
+                survived_dups.push((final_index, uri.to_owned()));
+            }
+            final_index += 1;
         }
-        if let Some(uri) = &row.uri
-            && to_remove_uris.contains(uri)
-        {
-            survived_dups.push((final_index, uri.clone()));
-        }
-        final_index += 1;
-    }
 
-    let mut sorted_uris: Vec<String> = to_remove_uris.into_iter().collect();
-    sorted_uris.sort();
-    calls += sorted_uris
-        .len()
-        .div_ceil(PLAYLIST_ITEMS_WRITE_LIMIT)
-        .max(1);
-    steps.push(PlanStep::DeleteUriFromPlaylist {
-        playlist_id: playlist.id.clone(),
-        expected_snapshot: playlist.snapshot_id.clone(),
-        uris: sorted_uris,
-    });
-
-    if !survived_dups.is_empty() {
-        calls += survived_dups.len();
-        steps.push(PlanStep::ReinsertSurvivedDuplicates {
+        let mut sorted_uris: Vec<String> = to_remove_uris.into_iter().collect();
+        sorted_uris.sort();
+        calls += sorted_uris.len().div_ceil(PLAYLIST_ITEMS_WRITE_LIMIT);
+        steps.push(PlanStep::DeleteUriFromPlaylist {
             playlist_id: playlist.id.clone(),
-            items: survived_dups,
+            expected_snapshot: playlist.snapshot_id.clone(),
+            uris: sorted_uris,
         });
+
+        if !survived_dups.is_empty() {
+            calls += survived_dups.len();
+            steps.push(PlanStep::ReinsertSurvivedDuplicates {
+                playlist_id: playlist.id.clone(),
+                items: survived_dups,
+            });
+        }
     }
 
     let orphaned_tracks = if orphan_policy == OrphanPolicy::Allow {
@@ -358,8 +733,8 @@ pub fn compile_unfollow_plan(
             api_batches: batches,
         });
     }
+    calls += unique_targets.len().div_ceil(LIBRARY_URIS_BATCH_LIMIT);
     for (pl, _) in &unique_targets {
-        calls += 1;
         steps.push(PlanStep::UnfollowPlaylist {
             playlist_id: pl.id.clone(),
             uri: format!("spotify:playlist:{}", pl.id),
@@ -482,6 +857,12 @@ impl RunStatus {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct StepProgress {
+    pub completed_units: usize,
+    pub last_snapshot: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunRecord {
     pub run_id: String,
@@ -490,6 +871,8 @@ pub struct RunRecord {
     pub status: RunStatus,
     pub resolved_refs: BTreeMap<String, String>,
     pub step_states: Vec<StepState>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub step_progress: BTreeMap<usize, StepProgress>,
 }
 
 impl RunRecord {
@@ -501,6 +884,7 @@ impl RunRecord {
             status: RunStatus::Running,
             resolved_refs: BTreeMap::new(),
             step_states: vec![StepState::Pending; plan.steps.len()],
+            step_progress: BTreeMap::new(),
         }
     }
 }
@@ -527,11 +911,21 @@ pub trait RemotePort {
         description: &str,
     ) -> impl Future<Output = Result<()>>;
 
-    /// Fetches a playlist's current `(snapshot_id, ordered_uris)`.
+    /// Updates one or more playlist metadata fields (name, description, public visibility).
+    fn update_playlist_details(
+        &mut self,
+        playlist_id: &str,
+        name: Option<&str>,
+        description: Option<&str>,
+        public: Option<bool>,
+    ) -> impl Future<Output = Result<()>>;
+
+    /// Fetches a playlist's current `(snapshot_id, ordered_slots)`, where `None` preserves an
+    /// `Unavailable` (`item: null`) slot so playlist indices never shift.
     fn fetch_playlist_state(
         &mut self,
         playlist_id: &str,
-    ) -> impl Future<Output = Result<(Option<String>, Vec<String>)>>;
+    ) -> impl Future<Output = Result<(Option<String>, Vec<Option<String>>)>>;
 
     /// Appends up to `PLAYLIST_ITEMS_WRITE_LIMIT` URIs to a playlist and returns the new snapshot.
     fn append_uris(
@@ -570,8 +964,28 @@ pub trait RemotePort {
     /// Unfollows a playlist/library URI via `DELETE /me/library`.
     fn unfollow_uri(&mut self, uri: &str) -> impl Future<Output = Result<()>>;
 
+    /// Unfollows up to `LIBRARY_URIS_BATCH_LIMIT` playlist/library URIs in one batch.
+    fn unfollow_uris(&mut self, uris: &[String]) -> impl Future<Output = Result<()>> {
+        async move {
+            for uri in uris {
+                self.unfollow_uri(uri).await?;
+            }
+            Ok(())
+        }
+    }
+
     /// Follows a playlist/library URI via `PUT /me/library`.
     fn follow_uri(&mut self, uri: &str) -> impl Future<Output = Result<()>>;
+
+    /// Follows up to `LIBRARY_URIS_BATCH_LIMIT` playlist/library URIs in one batch.
+    fn follow_uris(&mut self, uris: &[String]) -> impl Future<Output = Result<()>> {
+        async move {
+            for uri in uris {
+                self.follow_uri(uri).await?;
+            }
+            Ok(())
+        }
+    }
 }
 
 /// Executes or resumes a `CompiledPlan` against `port`, updating `run` in place so any network
@@ -615,18 +1029,77 @@ pub async fn execute_or_resume_plan(
 
     run.status = RunStatus::Running;
 
-    for (step, state) in plan.steps.iter().zip(&mut run.step_states) {
-        if matches!(state, StepState::Confirmed { .. }) {
+    let mut step_idx = 0usize;
+    while step_idx < plan.steps.len() {
+        if matches!(run.step_states[step_idx], StepState::Confirmed { .. }) {
+            step_idx += 1;
             continue;
         }
-        *state = StepState::InFlight;
 
-        match execute_step(step, &mut run.resolved_refs, port).await {
+        if matches!(
+            plan.steps[step_idx],
+            PlanStep::UnfollowPlaylist { .. } | PlanStep::FollowPlaylist { .. }
+        ) {
+            let is_unfollow = matches!(plan.steps[step_idx], PlanStep::UnfollowPlaylist { .. });
+            let (batch_indices, batch_uris, next_idx) =
+                match collect_playlist_uri_batch(plan, run, step_idx, is_unfollow) {
+                    Ok(batch) => batch,
+                    Err(err) => {
+                        run.step_states[step_idx] = StepState::Failed {
+                            code: err.code,
+                            message: err.message.clone(),
+                        };
+                        run.status = RunStatus::Partial;
+                        return Err(err);
+                    }
+                };
+
+            for &idx in &batch_indices {
+                run.step_states[idx] = StepState::InFlight;
+            }
+            let res = if is_unfollow {
+                port.unfollow_uris(&batch_uris).await
+            } else {
+                port.follow_uris(&batch_uris).await
+            };
+            match res {
+                Ok(()) => {
+                    for &idx in &batch_indices {
+                        run.step_states[idx] = StepState::Confirmed { snapshot_id: None };
+                    }
+                    step_idx = next_idx;
+                    continue;
+                }
+                Err(err) => {
+                    for &idx in &batch_indices {
+                        run.step_states[idx] = StepState::Failed {
+                            code: err.code,
+                            message: err.message.clone(),
+                        };
+                    }
+                    run.status = RunStatus::Partial;
+                    return Err(err);
+                }
+            }
+        }
+
+        run.step_states[step_idx] = StepState::InFlight;
+
+        match execute_step(
+            step_idx,
+            &plan.steps[step_idx],
+            &mut run.resolved_refs,
+            &mut run.step_progress,
+            port,
+        )
+        .await
+        {
             Ok(snapshot_id) => {
-                *state = StepState::Confirmed { snapshot_id };
+                run.step_states[step_idx] = StepState::Confirmed { snapshot_id };
+                step_idx += 1;
             }
             Err(err) => {
-                *state = StepState::Failed {
+                run.step_states[step_idx] = StepState::Failed {
                     code: err.code,
                     message: err.message.clone(),
                 };
@@ -640,9 +1113,63 @@ pub async fn execute_or_resume_plan(
     Ok(())
 }
 
+fn resolve_playlist_uri(
+    playlist_id: &str,
+    uri: &str,
+    resolved_refs: &BTreeMap<String, String>,
+) -> Result<String> {
+    if uri.is_empty() || uri.starts_with("new:") {
+        let resolved_id = resolve_ref(playlist_id, resolved_refs)?;
+        Ok(format!("spotify:playlist:{resolved_id}"))
+    } else {
+        Ok(uri.to_owned())
+    }
+}
+
+fn collect_playlist_uri_batch(
+    plan: &CompiledPlan,
+    run: &RunRecord,
+    start_idx: usize,
+    is_unfollow: bool,
+) -> Result<(Vec<usize>, Vec<String>, usize)> {
+    let mut batch_indices = Vec::new();
+    let mut batch_uris = Vec::new();
+    let mut j = start_idx;
+    while j < plan.steps.len() && batch_indices.len() < LIBRARY_URIS_BATCH_LIMIT {
+        if matches!(run.step_states[j], StepState::Confirmed { .. }) {
+            break;
+        }
+        let ((PlanStep::UnfollowPlaylist { playlist_id, uri }, true)
+        | (PlanStep::FollowPlaylist { playlist_id, uri }, false)) = (&plan.steps[j], is_unfollow)
+        else {
+            break;
+        };
+        match resolve_playlist_uri(playlist_id, uri, &run.resolved_refs) {
+            Ok(target_uri) => {
+                batch_indices.push(j);
+                batch_uris.push(target_uri);
+                j += 1;
+            }
+            Err(err) if batch_indices.is_empty() => return Err(err),
+            Err(_) => break,
+        }
+    }
+    Ok((batch_indices, batch_uris, j))
+}
+
+fn slots_match_uris(slots: &[Option<String>], uris: &[String]) -> bool {
+    slots.len() == uris.len()
+        && slots
+            .iter()
+            .zip(uris.iter())
+            .all(|(slot, uri)| slot.as_deref() == Some(uri.as_str()))
+}
+
 async fn execute_step(
+    step_idx: usize,
     step: &PlanStep,
     resolved_refs: &mut BTreeMap<String, String>,
+    step_progress: &mut BTreeMap<usize, StepProgress>,
     port: &mut impl RemotePort,
 ) -> Result<Option<String>> {
     match step {
@@ -678,20 +1205,22 @@ async fn execute_step(
         }
         PlanStep::AddItemsAndVerify { target, uris, .. } => {
             let playlist_id = resolve_ref(target, resolved_refs)?.to_owned();
-            let (mut latest_snapshot, ordered_uris) =
+            let (mut latest_snapshot, ordered_slots) =
                 port.fetch_playlist_state(&playlist_id).await?;
-            if ordered_uris.len() > uris.len() || !uris.starts_with(&ordered_uris) {
+            if ordered_slots.len() > uris.len()
+                || !slots_match_uris(&ordered_slots, &uris[..ordered_slots.len()])
+            {
                 return Err(SpotiError::new(
                     ErrorCode::EVerifyFailed,
                     format!(
                         "playlist `{playlist_id}` has {} existing item(s) that do not form a prefix of the {} planned URI(s)",
-                        ordered_uris.len(),
+                        ordered_slots.len(),
                         uris.len()
                     ),
                 ));
             }
 
-            let remaining = &uris[ordered_uris.len()..];
+            let remaining = &uris[ordered_slots.len()..];
             if !remaining.is_empty() {
                 for chunk in remaining.chunks(PLAYLIST_ITEMS_WRITE_LIMIT) {
                     let next_snap = port.append_uris(&playlist_id, chunk).await?;
@@ -699,14 +1228,14 @@ async fn execute_step(
                         latest_snapshot = next_snap;
                     }
                 }
-                let (final_snapshot, final_uris) = port.fetch_playlist_state(&playlist_id).await?;
-                if final_uris != *uris {
+                let (final_snapshot, final_slots) = port.fetch_playlist_state(&playlist_id).await?;
+                if !slots_match_uris(&final_slots, uris) {
                     return Err(SpotiError::new(
                         ErrorCode::EVerifyFailed,
                         format!(
                             "post-write readback mismatch on playlist `{playlist_id}`: expected {} URI(s), observed {}",
                             uris.len(),
-                            final_uris.len()
+                            final_slots.len()
                         ),
                     ));
                 }
@@ -715,6 +1244,96 @@ async fn execute_step(
                 }
             }
             Ok(latest_snapshot)
+        }
+        PlanStep::AppendItemsToPlaylist {
+            playlist_id,
+            expected_snapshot,
+            base_len,
+            uris,
+            ..
+        } => {
+            let resolved_pl = resolve_ref(playlist_id, resolved_refs)?.to_owned();
+            let expected_final_len = base_len.checked_add(uris.len()).ok_or_else(|| {
+                SpotiError::new(ErrorCode::EVerifyFailed, "append target length overflow")
+            })?;
+            let (mut latest_snapshot, ordered_slots) =
+                port.fetch_playlist_state(&resolved_pl).await?;
+            if ordered_slots.len() < *base_len || ordered_slots.len() > expected_final_len {
+                return Err(SpotiError::new(
+                    ErrorCode::EVerifyFailed,
+                    format!(
+                        "playlist `{resolved_pl}` has {} item(s), outside expected append range {}..={expected_final_len}",
+                        ordered_slots.len(),
+                        base_len
+                    ),
+                ));
+            }
+            let already_appended = ordered_slots.len() - *base_len;
+            if already_appended == 0
+                && let Some(expected) = expected_snapshot.as_deref()
+                && latest_snapshot.as_deref() != Some(expected)
+            {
+                return Err(SpotiError::new(
+                    ErrorCode::ESnapshotConflict,
+                    format!(
+                        "playlist `{resolved_pl}` snapshot conflict: expected `{expected}`, live is `{}`",
+                        latest_snapshot.as_deref().unwrap_or("<none>")
+                    ),
+                )
+                .with_fix("spoticli sync && recompile plan"));
+            }
+            if !slots_match_uris(&ordered_slots[*base_len..], &uris[..already_appended]) {
+                return Err(SpotiError::new(
+                    ErrorCode::EVerifyFailed,
+                    format!(
+                        "playlist `{resolved_pl}` tail ({already_appended} item(s) after base {base_len}) does not match planned append prefix"
+                    ),
+                ));
+            }
+
+            let remaining = &uris[already_appended..];
+            if !remaining.is_empty() {
+                for chunk in remaining.chunks(PLAYLIST_ITEMS_WRITE_LIMIT) {
+                    let next_snap = port.append_uris(&resolved_pl, chunk).await?;
+                    if next_snap.is_some() {
+                        latest_snapshot = next_snap;
+                    }
+                }
+                let (final_snapshot, final_slots) = port.fetch_playlist_state(&resolved_pl).await?;
+                if final_slots.len() != expected_final_len
+                    || !slots_match_uris(&final_slots[*base_len..], uris)
+                {
+                    return Err(SpotiError::new(
+                        ErrorCode::EVerifyFailed,
+                        format!(
+                            "post-write readback mismatch on playlist `{resolved_pl}`: expected {expected_final_len} total item(s) ending with {} URI(s), observed {}",
+                            uris.len(),
+                            final_slots.len()
+                        ),
+                    ));
+                }
+                if final_snapshot.is_some() {
+                    latest_snapshot = final_snapshot;
+                }
+            }
+            Ok(latest_snapshot)
+        }
+        PlanStep::UpdatePlaylistDetails {
+            playlist_id,
+            name,
+            description,
+            public,
+            ..
+        } => {
+            let resolved_pl = resolve_ref(playlist_id, resolved_refs)?.to_owned();
+            port.update_playlist_details(
+                &resolved_pl,
+                name.as_deref(),
+                description.as_deref(),
+                *public,
+            )
+            .await?;
+            Ok(None)
         }
         PlanStep::SaveToLiked { uris, .. } => {
             for chunk in uris.chunks(LIBRARY_URIS_BATCH_LIMIT) {
@@ -728,32 +1347,49 @@ async fn execute_step(
             uris,
         } => {
             let resolved_pl = resolve_ref(playlist_id, resolved_refs)?.to_owned();
+            let progress = step_progress.get(&step_idx).cloned().unwrap_or_default();
+            let verify_snap = if progress.completed_units > 0 {
+                progress.last_snapshot.as_deref()
+            } else {
+                expected_snapshot.as_deref()
+            };
             let mut current_snapshot =
-                verify_live_snapshot(&resolved_pl, expected_snapshot.as_deref(), port).await?;
-            for chunk in uris.chunks(PLAYLIST_ITEMS_WRITE_LIMIT) {
+                verify_live_snapshot(&resolved_pl, verify_snap, port).await?;
+            for (chunk_idx, chunk) in uris
+                .chunks(PLAYLIST_ITEMS_WRITE_LIMIT)
+                .enumerate()
+                .skip(progress.completed_units)
+            {
                 let next_snap = port
                     .delete_uris(&resolved_pl, current_snapshot.as_deref(), chunk)
                     .await?;
                 if next_snap.is_some() {
                     current_snapshot = next_snap;
                 }
+                step_progress.insert(
+                    step_idx,
+                    StepProgress {
+                        completed_units: chunk_idx + 1,
+                        last_snapshot: current_snapshot.clone(),
+                    },
+                );
             }
             Ok(current_snapshot)
         }
         PlanStep::ReinsertSurvivedDuplicates { playlist_id, items } => {
             let resolved_pl = resolve_ref(playlist_id, resolved_refs)?.to_owned();
-            let (mut latest_snapshot, mut current_uris) =
+            let (mut latest_snapshot, mut current_slots) =
                 port.fetch_playlist_state(&resolved_pl).await?;
             for (pos, uri) in items {
-                if current_uris.get(*pos).map(String::as_str) == Some(uri.as_str()) {
+                if current_slots.get(*pos).and_then(Option::as_deref) == Some(uri.as_str()) {
                     continue;
                 }
                 let next_snap = port.insert_uri_at(&resolved_pl, *pos, uri).await?;
                 if next_snap.is_some() {
                     latest_snapshot = next_snap;
                 }
-                let insert_idx = (*pos).min(current_uris.len());
-                current_uris.insert(insert_idx, uri.clone());
+                let insert_idx = (*pos).min(current_slots.len());
+                current_slots.insert(insert_idx, Some(uri.clone()));
             }
             Ok(latest_snapshot)
         }
@@ -763,30 +1399,39 @@ async fn execute_step(
             moves,
         } => {
             let resolved_pl = resolve_ref(playlist_id, resolved_refs)?.to_owned();
+            let progress = step_progress.get(&step_idx).cloned().unwrap_or_default();
+            let verify_snap = if progress.completed_units > 0 {
+                progress.last_snapshot.as_deref()
+            } else {
+                expected_snapshot.as_deref()
+            };
             let mut current_snapshot =
-                verify_live_snapshot(&resolved_pl, expected_snapshot.as_deref(), port).await?;
-            for mv in moves {
+                verify_live_snapshot(&resolved_pl, verify_snap, port).await?;
+            for (mv_idx, mv) in moves.iter().enumerate().skip(progress.completed_units) {
                 let next_snap = port
                     .range_move(&resolved_pl, current_snapshot.as_deref(), mv)
                     .await?;
                 if next_snap.is_some() {
                     current_snapshot = next_snap;
                 }
+                step_progress.insert(
+                    step_idx,
+                    StepProgress {
+                        completed_units: mv_idx + 1,
+                        last_snapshot: current_snapshot.clone(),
+                    },
+                );
             }
             Ok(current_snapshot)
         }
         PlanStep::UnfollowPlaylist { playlist_id, uri } => {
-            let target_uri = if uri.is_empty() || uri.starts_with("new:") {
-                let resolved_id = resolve_ref(playlist_id, resolved_refs)?;
-                format!("spotify:playlist:{resolved_id}")
-            } else {
-                uri.clone()
-            };
-            port.unfollow_uri(&target_uri).await?;
+            let target_uri = resolve_playlist_uri(playlist_id, uri, resolved_refs)?;
+            port.unfollow_uris(&[target_uri]).await?;
             Ok(None)
         }
-        PlanStep::FollowPlaylist { uri, .. } => {
-            port.follow_uri(uri).await?;
+        PlanStep::FollowPlaylist { playlist_id, uri } => {
+            let target_uri = resolve_playlist_uri(playlist_id, uri, resolved_refs)?;
+            port.follow_uris(&[target_uri]).await?;
             Ok(None)
         }
     }
@@ -855,7 +1500,7 @@ pub fn compile_undo_plan(
     }
 
     match original_plan.risk.as_str() {
-        "additive_split" => Ok(compile_undo_additive_split(
+        "additive_split" | "create_playlist" => Ok(compile_undo_additive_split(
             undo_plan_id,
             run,
             original_plan,
@@ -864,6 +1509,7 @@ pub fn compile_undo_plan(
             compile_undo_reorder_lis(undo_plan_id, run, original_plan)
         }
         "unfollow" => Ok(compile_undo_unfollow(undo_plan_id, run, original_plan)),
+        "rename" | "undo_rename" => Ok(compile_undo_rename(undo_plan_id, run, original_plan)),
         other => Err(SpotiError::new(
             ErrorCode::EBadArg,
             format!("automatic compensating undo is not supported for plan risk `{other}`"),
@@ -900,7 +1546,7 @@ fn compile_undo_additive_split(
         }
     }
 
-    let calls = steps.len();
+    let calls = steps.len().div_ceil(LIBRARY_URIS_BATCH_LIMIT);
     let accounting = ConservationAccounting {
         input_occurrences: original_plan.accounting.input_occurrences,
         assigned_occurrences: 0,
@@ -916,6 +1562,72 @@ fn compile_undo_additive_split(
         plan_id: undo_plan_id.to_owned(),
         digest,
         risk: "undo_additive_split".to_owned(),
+        source: original_plan.source.clone(),
+        accounting,
+        steps,
+    }
+}
+
+/// Restores `prev_name`/`prev_description`/`prev_public` for every confirmed
+/// `UpdatePlaylistDetails` step in reverse order.
+fn compile_undo_rename(
+    undo_plan_id: &str,
+    run: &RunRecord,
+    original_plan: &CompiledPlan,
+) -> CompiledPlan {
+    let mut steps = Vec::new();
+
+    for (idx, step) in original_plan.steps.iter().enumerate().rev() {
+        if let PlanStep::UpdatePlaylistDetails {
+            playlist_id,
+            name,
+            description,
+            public,
+            prev_name,
+            prev_description,
+            prev_public,
+        } = step
+        {
+            let confirmed = matches!(run.step_states.get(idx), Some(StepState::Confirmed { .. }))
+                || run.status == RunStatus::Completed;
+            if !confirmed {
+                continue;
+            }
+            let restore_name = name.as_ref().and_then(|_| prev_name.clone());
+            let restore_description = description.as_ref().and_then(|_| prev_description.clone());
+            let restore_public = public.and_then(|_| *prev_public);
+            if restore_name.is_none() && restore_description.is_none() && restore_public.is_none() {
+                continue;
+            }
+            let resolved_playlist_id = resolve_ref(playlist_id, &run.resolved_refs)
+                .unwrap_or(playlist_id.as_str())
+                .to_owned();
+            steps.push(PlanStep::UpdatePlaylistDetails {
+                playlist_id: resolved_playlist_id,
+                name: restore_name,
+                description: restore_description,
+                public: restore_public,
+                prev_name: name.clone().or_else(|| prev_name.clone()),
+                prev_description: description.clone().or_else(|| prev_description.clone()),
+                prev_public: (*public).or(*prev_public),
+            });
+        }
+    }
+
+    let accounting = ConservationAccounting {
+        input_occurrences: original_plan.accounting.input_occurrences,
+        assigned_occurrences: 0,
+        held_in_source: original_plan.accounting.input_occurrences,
+        source_removals: 0,
+        orphaned_tracks: 0,
+        local_preserved: original_plan.accounting.local_preserved,
+        estimated_api_calls: steps.len(),
+    };
+    let digest = PlanDigest::compute(&(&steps, &accounting)).0;
+    CompiledPlan {
+        plan_id: undo_plan_id.to_owned(),
+        digest,
+        risk: "undo_rename".to_owned(),
         source: original_plan.source.clone(),
         accounting,
         steps,
@@ -956,7 +1668,7 @@ fn compile_undo_unfollow(
         source_removals: 0,
         orphaned_tracks: 0,
         local_preserved: original_plan.accounting.local_preserved,
-        estimated_api_calls: steps.len(),
+        estimated_api_calls: steps.len().div_ceil(LIBRARY_URIS_BATCH_LIMIT),
     };
     let digest = PlanDigest::compute(&(&steps, &accounting)).0;
     CompiledPlan {
@@ -982,18 +1694,26 @@ fn compile_undo_reorder_lis(
             playlist_id, moves, ..
         } = step
         {
-            let expected_snapshot = match run.step_states.get(idx) {
-                Some(StepState::Confirmed { snapshot_id }) => snapshot_id.clone(),
-                _ if run.status == RunStatus::Completed => None,
-                _ => continue,
+            let (moves_to_invert, expected_snapshot) = match run.step_states.get(idx) {
+                Some(StepState::Confirmed { snapshot_id }) => {
+                    (moves.as_slice(), snapshot_id.clone())
+                }
+                _ if run.status == RunStatus::Completed => (moves.as_slice(), None),
+                _ => match run.step_progress.get(&idx) {
+                    Some(progress) if progress.completed_units > 0 => {
+                        let completed = progress.completed_units.min(moves.len());
+                        (&moves[..completed], progress.last_snapshot.clone())
+                    }
+                    _ => continue,
+                },
             };
 
             let resolved_playlist_id = resolve_ref(playlist_id, &run.resolved_refs)
                 .unwrap_or(playlist_id.as_str())
                 .to_owned();
 
-            let mut inverted_moves = Vec::with_capacity(moves.len());
-            for mv in moves.iter().rev() {
+            let mut inverted_moves = Vec::with_capacity(moves_to_invert.len());
+            for mv in moves_to_invert.iter().rev() {
                 inverted_moves.push(invert_range_move(mv)?);
             }
             calls += inverted_moves.len();

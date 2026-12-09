@@ -1,11 +1,13 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-use spoticli_core::{ErrorCode, ItemKind, OccurrenceRow};
+use spoticli_core::{Coverage, ErrorCode, ItemKind, OccurrenceRow, PlaylistRecord};
 use spoticli_graph::{
-    DedupeBy, KeepOccurrence, apply_cluster_overrides, apply_range_move, boundary_candidates,
-    cluster_occurrences, compute_lis_range_moves, plan_dedupe_removals, sequence_energy_arc,
+    DedupeBy, KeepOccurrence, apply_cluster_overrides, apply_range_move, audit_dead_playlists,
+    boundary_candidates, cluster_occurrences, compute_lis_range_moves, plan_dedupe_removals,
+    sequence_energy_arc,
 };
+use spoticli_store::{IngestItem, Store};
 
 #[allow(clippy::too_many_arguments)]
 fn make_row(
@@ -30,6 +32,7 @@ fn make_row(
         title: title.to_owned(),
         album: "Synthetic Album".to_owned(),
         year: Some(2020),
+        isrc: None,
         added_at: added_at.map(str::to_owned),
         bpm,
         energy,
@@ -936,4 +939,456 @@ fn sequence_energy_arc_handles_small_missing_and_nan_inputs_cleanly() {
         );
     }
     assert_eq!(replayed, arc);
+}
+
+#[test]
+fn tagless_acoustic_clustering_splits_three_regimes_deterministically_and_holds_featureless() {
+    let mut rows = Vec::new();
+    let mut pos = 0usize;
+
+    // Regime A: ~74 BPM low-energy / low-valence ambient (ZERO tags).
+    let mut ambient_occs = Vec::new();
+    for (i, (bpm, energy, valence)) in [
+        (72.0, 0.16, 0.20),
+        (74.0, 0.18, 0.22),
+        (75.0, 0.20, 0.19),
+        (73.0, 0.15, 0.24),
+        (76.0, 0.21, 0.21),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        rows.push(make_row(
+            pos,
+            ItemKind::Track,
+            Some(&format!("spotify:track:amb{i}")),
+            "Ambient Artist",
+            &format!("Drift {i}"),
+            Some("2024-01-01T00:00:00Z"),
+            Some(bpm),
+            Some(energy),
+            Some(valence),
+            &[],
+        ));
+        ambient_occs.push(format!("v1/{pos}"));
+        pos += 1;
+    }
+
+    // Regime B: ~122 BPM high-energy / high-valence house (ZERO tags).
+    let mut house_occs = Vec::new();
+    for (i, (bpm, energy, valence)) in [
+        (120.0, 0.80, 0.76),
+        (122.0, 0.82, 0.79),
+        (123.0, 0.84, 0.81),
+        (121.0, 0.79, 0.75),
+        (124.0, 0.83, 0.78),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        rows.push(make_row(
+            pos,
+            ItemKind::Track,
+            Some(&format!("spotify:track:house{i}")),
+            "House Artist",
+            &format!("Groove {i}"),
+            Some("2024-01-02T00:00:00Z"),
+            Some(bpm),
+            Some(energy),
+            Some(valence),
+            &[],
+        ));
+        house_occs.push(format!("v1/{pos}"));
+        pos += 1;
+    }
+
+    // Regime C: ~148 BPM high-energy / low-valence techno (ZERO tags).
+    let mut techno_occs = Vec::new();
+    for (i, (bpm, energy, valence)) in [
+        (146.0, 0.87, 0.18),
+        (148.0, 0.89, 0.20),
+        (149.0, 0.91, 0.22),
+        (147.0, 0.86, 0.17),
+        (150.0, 0.90, 0.21),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        rows.push(make_row(
+            pos,
+            ItemKind::Track,
+            Some(&format!("spotify:track:tech{i}")),
+            "Techno Artist",
+            &format!("Pulse {i}"),
+            Some("2024-01-03T00:00:00Z"),
+            Some(bpm),
+            Some(energy),
+            Some(valence),
+            &[],
+        ));
+        techno_occs.push(format!("v1/{pos}"));
+        pos += 1;
+    }
+
+    // Featureless tracks (no tags, no audio features) -> must stay held in group 0.
+    let mut held_occs = Vec::new();
+    for i in 0..3 {
+        rows.push(make_row(
+            pos,
+            ItemKind::Track,
+            Some(&format!("spotify:track:blank{i}")),
+            "Mystery",
+            &format!("Unenriched {i}"),
+            Some("2024-01-04T00:00:00Z"),
+            None,
+            None,
+            None,
+            &[],
+        ));
+        held_occs.push(format!("v1/{pos}"));
+        pos += 1;
+    }
+
+    // Local item (even with audio features) -> must stay held in group 0.
+    rows.push(make_row(
+        pos,
+        ItemKind::Local,
+        Some("spotify:local:local_artist:album:rip:210"),
+        "Local Artist",
+        "Local Rip",
+        Some("2024-01-05T00:00:00Z"),
+        Some(122.0),
+        Some(0.82),
+        Some(0.78),
+        &[],
+    ));
+    held_occs.push(format!("v1/{pos}"));
+
+    let run = cluster_occurrences(7, "p:tagless", &rows, Some(3), &[]);
+
+    assert_eq!(run.input_occurrences, rows.len());
+    assert_eq!(
+        run.assigned_occurrences + run.held_occurrences,
+        run.input_occurrences
+    );
+    assert_eq!(run.assigned_occurrences, 15);
+    assert_eq!(run.held_occurrences, 4);
+    assert_eq!(
+        run.clusters.len(),
+        3,
+        "expected 3 acoustic clusters, got {:?}",
+        run.clusters
+    );
+    assert_eq!(
+        run.clusters.iter().map(|c| c.count).sum::<usize>(),
+        run.assigned_occurrences
+    );
+
+    // Every regime's tracks land cleanly in one distinct non-zero group.
+    let regime_group = |occs: &[String], name: &str| -> usize {
+        let groups: HashSet<usize> = occs
+            .iter()
+            .map(|occ| run.assignments.get(occ).copied().expect("assigned occ"))
+            .collect();
+        assert_eq!(
+            groups.len(),
+            1,
+            "{name} regime split across multiple groups: {groups:?}"
+        );
+        let group = *groups.iter().next().expect("single group");
+        assert_ne!(group, 0, "{name} regime should not be held in group 0");
+        group
+    };
+
+    let amb_group = regime_group(&ambient_occs, "ambient");
+    let house_group = regime_group(&house_occs, "house");
+    let techno_group = regime_group(&techno_occs, "techno");
+    let distinct_groups: HashSet<usize> =
+        [amb_group, house_group, techno_group].into_iter().collect();
+    assert_eq!(distinct_groups.len(), 3);
+
+    // Acoustic clusters are sorted ascending by energy/BPM: ambient < house < techno.
+    assert_eq!(amb_group, 1);
+    assert_eq!(house_group, 2);
+    assert_eq!(techno_group, 3);
+
+    // Featureless tracks and Local item stay held in group 0.
+    for occ in &held_occs {
+        assert_eq!(
+            run.assignments.get(occ).copied(),
+            Some(0),
+            "expected {occ} to stay held in group 0"
+        );
+    }
+
+    // Labels are descriptive, distinct, and never bare "Cluster N".
+    let mut seen_labels = HashSet::new();
+    for card in &run.clusters {
+        assert!(!card.label_hint.is_empty());
+        assert!(
+            !card.label_hint.starts_with("Cluster "),
+            "expected descriptive acoustic label, got `{}`",
+            card.label_hint
+        );
+        assert!(
+            card.label_hint.contains("BPM"),
+            "expected BPM cue in acoustic label, got `{}`",
+            card.label_hint
+        );
+        assert!(
+            seen_labels.insert(card.label_hint.clone()),
+            "duplicate acoustic label `{}`",
+            card.label_hint
+        );
+    }
+
+    // Strictly deterministic across repeated calls.
+    let repeat = cluster_occurrences(7, "p:tagless", &rows, Some(3), &[]);
+    assert_eq!(repeat.assignments, run.assignments);
+    assert_eq!(repeat.boundary_occurrences, run.boundary_occurrences);
+    assert_eq!(repeat.assigned_occurrences, run.assigned_occurrences);
+    assert_eq!(repeat.held_occurrences, run.held_occurrences);
+    let card_sig = |r: &spoticli_graph::ClusterRun| -> Vec<(usize, usize, String, Option<u64>)> {
+        r.clusters
+            .iter()
+            .map(|c| {
+                (
+                    c.group,
+                    c.count,
+                    c.label_hint.clone(),
+                    c.median_bpm.map(f64::to_bits),
+                )
+            })
+            .collect()
+    };
+    assert_eq!(card_sig(&repeat), card_sig(&run));
+}
+
+#[test]
+fn acoustic_clustering_deduplicates_colliding_labels_and_backfills_partial_tags() {
+    // Two upbeat ~124 BPM regimes differing in energy/valence + one tagged jazz group.
+    let rows = vec![
+        make_row(
+            0,
+            ItemKind::Track,
+            Some("spotify:track:jz1"),
+            "Jazz Quartet",
+            "Blue Room",
+            None,
+            Some(92.0),
+            Some(0.32),
+            Some(0.50),
+            &["jazz"],
+        ),
+        make_row(
+            1,
+            ItemKind::Track,
+            Some("spotify:track:jz2"),
+            "Jazz Quartet",
+            "Night Train",
+            None,
+            Some(94.0),
+            Some(0.34),
+            Some(0.52),
+            &["jazz"],
+        ),
+        // Colliding base label: both ~124 BPM and Upbeat (e in 0.60..0.80, v >= 0.50).
+        make_row(
+            2,
+            ItemKind::Track,
+            Some("spotify:track:u1"),
+            "NuDisco",
+            "Warm Pulse 1",
+            None,
+            Some(124.0),
+            Some(0.62),
+            Some(0.55),
+            &[],
+        ),
+        make_row(
+            3,
+            ItemKind::Track,
+            Some("spotify:track:u2"),
+            "NuDisco",
+            "Warm Pulse 2",
+            None,
+            Some(124.0),
+            Some(0.63),
+            Some(0.56),
+            &[],
+        ),
+        make_row(
+            4,
+            ItemKind::Track,
+            Some("spotify:track:u3"),
+            "EuroPop",
+            "Bright Peak 1",
+            None,
+            Some(124.0),
+            Some(0.79),
+            Some(0.95),
+            &[],
+        ),
+        make_row(
+            5,
+            ItemKind::Track,
+            Some("spotify:track:u4"),
+            "EuroPop",
+            "Bright Peak 2",
+            None,
+            Some(124.0),
+            Some(0.78),
+            Some(0.94),
+            &[],
+        ),
+    ];
+
+    let run = cluster_occurrences(9, "p:hybrid", &rows, Some(3), &[]);
+    assert_eq!(run.clusters.len(), 3);
+    assert_eq!(run.assigned_occurrences, 6);
+    assert_eq!(run.held_occurrences, 0);
+
+    let labels: HashSet<&str> = run.clusters.iter().map(|c| c.label_hint.as_str()).collect();
+    assert_eq!(
+        labels.len(),
+        3,
+        "colliding acoustic labels must be deduplicated: {:?}",
+        run.clusters
+    );
+    assert!(
+        run.clusters
+            .iter()
+            .all(|c| !c.label_hint.starts_with("Cluster "))
+    );
+}
+
+#[test]
+fn audit_dead_playlists_gates_unplayed_on_history_and_deduplicates_unique_at_risk() {
+    let mut store = Store::open_in_memory().expect("in-memory store");
+
+    let stale_pl = PlaylistRecord {
+        id: "pl_stale_001".to_owned(),
+        short_ref: "p:pl_st".to_owned(),
+        name: "Forgotten Mix".to_owned(),
+        description: String::new(),
+        owner_id: "me".to_owned(),
+        owned_by_me: true,
+        collaborative: false,
+        public: Some(false),
+        snapshot_id: Some("snap-1".to_owned()),
+        coverage: Coverage::Complete,
+        item_count: Some(6),
+        latest_view_id: None,
+        last_added_at: Some("2020-05-01T00:00:00Z".to_owned()),
+    };
+    store
+        .upsert_playlist_meta(&stale_pl)
+        .expect("upsert stale playlist");
+
+    let unique_dup_item = IngestItem {
+        kind: ItemKind::Track,
+        track_id: Some("trk_unique_dup".to_owned()),
+        uri: Some("spotify:track:trk_unique_dup".to_owned()),
+        title: "Rare Cut".to_owned(),
+        artist: "Solo Artist".to_owned(),
+        album: "Vault".to_owned(),
+        year: Some(2019),
+        isrc: None,
+        added_at: Some("2020-05-01T00:00:00Z".to_owned()),
+        playable: Some(true),
+    };
+    let liked_item = IngestItem {
+        kind: ItemKind::Track,
+        track_id: Some("trk_liked".to_owned()),
+        uri: Some("spotify:track:trk_liked".to_owned()),
+        title: "Saved Favorite".to_owned(),
+        artist: "Fav Band".to_owned(),
+        album: "Hits".to_owned(),
+        year: Some(2020),
+        isrc: None,
+        added_at: Some("2020-05-01T00:00:00Z".to_owned()),
+        playable: Some(true),
+    };
+
+    // 3 duplicate copies of the single unique unliked track + 3 copies of a liked track
+    // (6 total occurrences so the playlist is not flagged "tiny").
+    let items = vec![
+        unique_dup_item.clone(),
+        unique_dup_item.clone(),
+        unique_dup_item,
+        liked_item.clone(),
+        liked_item.clone(),
+        liked_item.clone(),
+    ];
+    store
+        .ingest_playlist_view(
+            &stale_pl.id,
+            Some("snap-1"),
+            Coverage::Complete,
+            "2025-01-01T00:00:00Z",
+            &items,
+        )
+        .expect("ingest stale playlist view");
+    store
+        .upsert_liked(&liked_item, "2020-05-01T00:00:00Z")
+        .expect("upsert liked track");
+
+    // 1. Before history is imported: stale + 0 plays must NOT be flagged "unplayed",
+    //    and 3 duplicate occurrences of one unique track count as unique_at_risk == 1.
+    let before = audit_dead_playlists(&store, "2024-01-01T00:00:00Z").expect("audit before");
+    let row_before = before
+        .iter()
+        .find(|r| r.name == stale_pl.name)
+        .expect("stale playlist should appear in dead audit");
+    assert!(
+        row_before.flags.iter().any(|f| f == "stale"),
+        "expected stale flag, got {:?}",
+        row_before.flags
+    );
+    assert!(
+        !row_before.flags.iter().any(|f| f == "unplayed"),
+        "must not flag unplayed before history import, got {:?}",
+        row_before.flags
+    );
+    assert_eq!(
+        row_before.unique_at_risk, 1,
+        "3 duplicate occurrences of one unique track must count as 1 unique_at_risk"
+    );
+
+    // 2. After marking history imported: the same stale 0-play playlist IS flagged "unplayed".
+    store
+        .mark_history_imported("2025-01-02T00:00:00Z")
+        .expect("mark history imported");
+    let after = audit_dead_playlists(&store, "2024-01-01T00:00:00Z").expect("audit after");
+    let row_after = after
+        .iter()
+        .find(|r| r.name == stale_pl.name)
+        .expect("stale playlist should still appear after history import");
+    assert!(
+        row_after.flags.iter().any(|f| f == "stale"),
+        "expected stale flag, got {:?}",
+        row_after.flags
+    );
+    assert!(
+        row_after.flags.iter().any(|f| f == "unplayed"),
+        "expected unplayed flag once history is imported, got {:?}",
+        row_after.flags
+    );
+    assert_eq!(row_after.unique_at_risk, 1);
+
+    // 3. Once a track has recorded plays, "unplayed" clears while "stale" remains.
+    store
+        .set_track_history("trk_unique_dup", 4, Some(0.0))
+        .expect("record track plays");
+    let played = audit_dead_playlists(&store, "2024-01-01T00:00:00Z").expect("audit played");
+    let row_played = played
+        .iter()
+        .find(|r| r.name == stale_pl.name)
+        .expect("stale playlist remains flagged stale");
+    assert!(row_played.flags.iter().any(|f| f == "stale"));
+    assert!(
+        !row_played.flags.iter().any(|f| f == "unplayed"),
+        "playlist with plays > 0 must not be flagged unplayed: {:?}",
+        row_played.flags
+    );
 }
