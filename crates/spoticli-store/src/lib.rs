@@ -556,23 +556,19 @@ impl Store {
     }
 
     pub fn add_tags(&self, track_id: &str, tags: &[&str]) -> Result<()> {
-        {
-            let mut stmt = self
-                .conn
-                .prepare_cached(
-                    "INSERT OR REPLACE INTO track_tags (track_id, tag, weight) VALUES (?1, ?2, 1.0)",
-                )
-                .map_err(|err| {
-                    SpotiError::new(ErrorCode::EInternal, format!("prepare tag failed: {err}"))
-                })?;
-            for tag in tags {
-                stmt.execute(params![track_id, tag.to_ascii_lowercase()])
-                    .map_err(|err| {
-                        SpotiError::new(ErrorCode::EInternal, format!("insert tag failed: {err}"))
-                    })?;
-            }
-        }
-        refresh_track_fts(&self.conn, track_id)?;
+        let tx = self.conn.unchecked_transaction().map_err(|err| {
+            SpotiError::new(
+                ErrorCode::EInternal,
+                format!("begin add_tags tx failed: {err}"),
+            )
+        })?;
+        insert_tags_and_refresh_fts(&tx, track_id, tags)?;
+        tx.commit().map_err(|err| {
+            SpotiError::new(
+                ErrorCode::EInternal,
+                format!("commit add_tags tx failed: {err}"),
+            )
+        })?;
         Ok(())
     }
 
@@ -712,17 +708,16 @@ impl Store {
         let db_err = |err: rusqlite::Error| {
             SpotiError::new(ErrorCode::EInternal, format!("artist genres: {err}"))
         };
-        self.conn
-            .execute(
-                "INSERT INTO artists (id, name, genres, fetched_at) VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT(id) DO UPDATE SET
-                    name = excluded.name, genres = excluded.genres, fetched_at = excluded.fetched_at",
-                params![artist_id, name, genres.join("\n"), fetched_at],
-            )
-            .map_err(db_err)?;
+        let tx = self.conn.transaction().map_err(db_err)?;
+        tx.execute(
+            "INSERT INTO artists (id, name, genres, fetched_at) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name, genres = excluded.genres, fetched_at = excluded.fetched_at",
+            params![artist_id, name, genres.join("\n"), fetched_at],
+        )
+        .map_err(db_err)?;
         let track_ids = {
-            let mut stmt = self
-                .conn
+            let mut stmt = tx
                 .prepare_cached("SELECT track_id FROM track_artists WHERE artist_id = ?1")
                 .map_err(db_err)?;
             stmt.query_map(params![artist_id], |row| row.get::<_, String>(0))
@@ -732,8 +727,7 @@ impl Store {
         };
         for track_id in &track_ids {
             let joined_genres = {
-                let mut stmt = self
-                    .conn
+                let mut stmt = tx
                     .prepare_cached(
                         "SELECT a.genres FROM track_artists ta JOIN artists a ON a.id = ta.artist_id
                          WHERE ta.track_id = ?1 AND a.fetched_at IS NOT NULL",
@@ -752,9 +746,10 @@ impl Store {
             tags.sort_unstable();
             tags.dedup();
             if !tags.is_empty() {
-                self.add_tags(track_id, &tags)?;
+                insert_tags_and_refresh_fts(&tx, track_id, &tags)?;
             }
         }
+        tx.commit().map_err(db_err)?;
         Ok(track_ids.len())
     }
 
@@ -1399,53 +1394,68 @@ impl Store {
         created_at: &str,
         rows: &[OccurrenceRow],
     ) -> Result<()> {
-        self.conn
-            .execute(
-                "INSERT OR REPLACE INTO sets (name, source_desc, created_at) VALUES (?1, ?2, ?3)",
-                params![name, source_desc, created_at],
+        let tx = self.conn.unchecked_transaction().map_err(|err| {
+            SpotiError::new(
+                ErrorCode::EInternal,
+                format!("begin save_set tx failed: {err}"),
             )
-            .map_err(|err| {
-                SpotiError::new(ErrorCode::EInternal, format!("save set failed: {err}"))
-            })?;
-        self.conn
-            .execute("DELETE FROM set_members WHERE set_name = ?1", params![name])
+        })?;
+        tx.execute(
+            "INSERT OR REPLACE INTO sets (name, source_desc, created_at) VALUES (?1, ?2, ?3)",
+            params![name, source_desc, created_at],
+        )
+        .map_err(|err| SpotiError::new(ErrorCode::EInternal, format!("save set failed: {err}")))?;
+        tx.execute("DELETE FROM set_members WHERE set_name = ?1", params![name])
             .map_err(|err| {
                 SpotiError::new(ErrorCode::EInternal, format!("clear set failed: {err}"))
             })?;
 
-        for (ord, row) in rows.iter().enumerate() {
-            let tid = row
-                .uri
-                .as_deref()
-                .and_then(|u| u.strip_prefix("spotify:track:"))
-                .map(str::to_owned);
-            self.conn
-                .execute(
+        {
+            let mut stmt = tx
+                .prepare_cached(
                     "
                     INSERT INTO set_members (
                         set_name, ord, occ_ref, track_id, uri, title, artist, album, year, kind
                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
                     ",
-                    params![
-                        name,
-                        ord as i64,
-                        row.occ,
-                        tid,
-                        row.uri,
-                        row.title,
-                        row.artist,
-                        row.album,
-                        row.year,
-                        row.kind.as_str(),
-                    ],
                 )
+                .map_err(|err| {
+                    SpotiError::new(
+                        ErrorCode::EInternal,
+                        format!("prepare set member insert failed: {err}"),
+                    )
+                })?;
+            for (ord, row) in rows.iter().enumerate() {
+                let tid = row
+                    .uri
+                    .as_deref()
+                    .and_then(|u| u.strip_prefix("spotify:track:"));
+                stmt.execute(params![
+                    name,
+                    ord as i64,
+                    row.occ,
+                    tid,
+                    row.uri,
+                    row.title,
+                    row.artist,
+                    row.album,
+                    row.year,
+                    row.kind.as_str(),
+                ])
                 .map_err(|err| {
                     SpotiError::new(
                         ErrorCode::EInternal,
                         format!("insert set member failed: {err}"),
                     )
                 })?;
+            }
         }
+        tx.commit().map_err(|err| {
+            SpotiError::new(
+                ErrorCode::EInternal,
+                format!("commit save_set tx failed: {err}"),
+            )
+        })?;
         Ok(())
     }
 
@@ -2235,6 +2245,25 @@ impl Store {
         }
         Ok(map)
     }
+}
+
+fn insert_tags_and_refresh_fts(conn: &Connection, track_id: &str, tags: &[&str]) -> Result<()> {
+    {
+        let mut stmt = conn
+            .prepare_cached(
+                "INSERT OR REPLACE INTO track_tags (track_id, tag, weight) VALUES (?1, ?2, 1.0)",
+            )
+            .map_err(|err| {
+                SpotiError::new(ErrorCode::EInternal, format!("prepare tag failed: {err}"))
+            })?;
+        for tag in tags {
+            stmt.execute(params![track_id, tag.to_ascii_lowercase()])
+                .map_err(|err| {
+                    SpotiError::new(ErrorCode::EInternal, format!("insert tag failed: {err}"))
+                })?;
+        }
+    }
+    refresh_track_fts(conn, track_id)
 }
 
 fn refresh_track_fts(conn: &Connection, track_id: &str) -> Result<()> {
