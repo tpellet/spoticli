@@ -12,15 +12,15 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use spoticli_api::{
-    AccountsClient, DEFAULT_SCOPES, PkceChallenge, RetryPolicy, SPOTIFY_ACCOUNTS_BASE_URL,
-    SPOTIFY_API_BASE_URL, SpotifyClient, TokenRefresher, TokenResponse, random_oauth_state,
+    AccountsClient, DEFAULT_SCOPES, PkceChallenge, RateBlockHook, RetryPolicy,
+    SPOTIFY_ACCOUNTS_BASE_URL, SPOTIFY_API_BASE_URL, SpotifyClient, TOKEN_REFRESH_MARGIN_SECS,
+    TokenRefresher, TokenResponse, random_oauth_state,
 };
 use spoticli_core::{ErrorCode, Result, SpotiError};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 
 pub const DEFAULT_REDIRECT_URI: &str = "http://127.0.0.1:8888/callback";
-const REFRESH_MARGIN_SECS: u64 = 60;
 const MAX_REQUEST_HEAD_BYTES: usize = 16 * 1024;
 static SAVE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -148,7 +148,7 @@ pub fn live_session(auth_path: &Path, retry: RetryPolicy) -> Result<LiveSession>
                 .with_fix("spoticli auth login --client-id <your app's client id>"),
         );
     };
-    if auth.expires_at <= now_secs() + REFRESH_MARGIN_SECS {
+    if auth.expires_at <= now_secs() + TOKEN_REFRESH_MARGIN_SECS {
         let accounts = AccountsClient::new(accounts_base_url())?;
         let token = super::block_on_async(accounts.refresh(&auth.client_id, &auth.refresh_token))??;
         auth.apply_token(token);
@@ -185,6 +185,8 @@ pub struct LoginOptions {
     pub redirect_uri: String,
     pub open_browser: bool,
     pub timeout: Duration,
+    /// Records a 429 block from the `GET /me` call that ends the login.
+    pub on_rate_block: Option<RateBlockHook>,
 }
 
 /// Runs the interactive PKCE login: prints the authorize URL, waits for the redirect on the
@@ -256,7 +258,10 @@ pub async fn login(auth_path: &Path, opts: &LoginOptions) -> Result<StoredAuth> 
         .refresh_token
         .clone()
         .ok_or_else(|| SpotiError::new(ErrorCode::EAuth, "Spotify returned no refresh token"))?;
-    let client = SpotifyClient::with_base_url(api_base_url(), token.access_token.clone())?;
+    let mut client = SpotifyClient::with_base_url(api_base_url(), token.access_token.clone())?;
+    if let Some(hook) = &opts.on_rate_block {
+        client = client.with_rate_block_hook(Arc::clone(hook));
+    }
     let me = client.current_user().await?;
 
     let auth = StoredAuth {

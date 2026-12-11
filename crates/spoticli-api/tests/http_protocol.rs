@@ -2,11 +2,12 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use spoticli_api::{
-    DEFAULT_SCOPES, ReccoBeatsClient, RemotePlaylistItemsOutcome, SpotifyClient, TokenRefresher,
+    DEFAULT_SCOPES, RateBlock, RateBlockHook, RateBlockKind, ReccoBeatsClient,
+    RemotePlaylistItemsOutcome, RequestBudget, RetryPolicy, SpotifyClient, TokenRefresher,
     parse_streaming_history_json,
 };
 use spoticli_core::{ErrorCode, ItemKind};
@@ -389,10 +390,223 @@ async fn retry_after_429_enforces_max_sleep_threshold_and_retry_cap() {
     let err = cap_client
         .list_user_playlists()
         .await
-        .expect_err("must stop after 2 automatic retries");
+        .expect_err("the second 429 of a run must stop it");
     assert_eq!(err.code, ErrorCode::ERateLimited);
-    assert_eq!(err.retry_after_s, Some(0));
-    assert_eq!(cap_recorded.lock().expect("lock").len(), 3);
+    assert_eq!(
+        err.retry_after_s,
+        Some(30),
+        "a repeated 429 blocks for at least one full 30 s window"
+    );
+    assert_eq!(
+        cap_recorded.lock().expect("lock").len(),
+        2,
+        "one retry after the first 429, none after the second"
+    );
+}
+
+/// Collects every [`RateBlock`] a client reports.
+fn block_recorder() -> (RateBlockHook, Arc<Mutex<Vec<RateBlock>>>) {
+    let blocks = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&blocks);
+    let hook: RateBlockHook = Arc::new(move |block: &RateBlock| {
+        sink.lock().expect("lock blocks").push(block.clone());
+    });
+    (hook, blocks)
+}
+
+/// 40 requests per rolling 2 s: 10 back to back, then one every 66 ms (133 ms after a 429).
+const QUICK_BUDGET: RequestBudget = RequestBudget {
+    max_requests: 40,
+    window: Duration::from_secs(2),
+    burst: 10,
+};
+
+#[tokio::test]
+async fn budget_caps_request_starts_in_every_rolling_window() {
+    let arrivals = Arc::new(Mutex::new(Vec::new()));
+    let arrivals_bg = Arc::clone(&arrivals);
+    let (base_url, _) = spawn_mock_server(move |_idx, _req| {
+        arrivals_bg
+            .lock()
+            .expect("lock arrivals")
+            .push(Instant::now());
+        MockResponse::ok_json(&json!({"artists": [null]}))
+    })
+    .await;
+
+    // 6 requests per rolling second: 2 back to back, then one every 250 ms.
+    let budget = RequestBudget {
+        max_requests: 6,
+        window: Duration::from_secs(1),
+        burst: 2,
+    };
+    let client = SpotifyClient::with_base_url(&base_url, "test-token")
+        .expect("build client")
+        .with_budget(budget);
+    let started = Instant::now();
+    for idx in 0..12 {
+        client
+            .get_artists(&[format!("artist_{idx}")])
+            .await
+            .expect("get artists");
+    }
+    let elapsed = started.elapsed();
+
+    let arrivals = arrivals.lock().expect("lock arrivals");
+    assert_eq!(arrivals.len(), 12);
+    assert_eq!(client.requests_sent(), 12);
+    let busiest = (0..arrivals.len())
+        .map(|lo| {
+            arrivals[lo..]
+                .iter()
+                .take_while(|at| at.duration_since(arrivals[lo]) < budget.window)
+                .count()
+        })
+        .max()
+        .unwrap_or(0);
+    assert!(
+        busiest <= 6,
+        "{busiest} requests arrived inside one rolling second; the budget is 6"
+    );
+    assert!(
+        elapsed >= Duration::from_millis(2_400),
+        "12 requests at 6 per second with a burst of 2 need 10 x 250 ms, took {elapsed:?}"
+    );
+}
+
+#[tokio::test]
+async fn second_429_in_one_run_stops_it_and_nothing_more_is_sent() {
+    let (base_url, recorded) = spawn_mock_server(|idx, _req| match idx {
+        0 | 2 => MockResponse::json(
+            429,
+            "Too Many Requests",
+            &json!({"error": {"status": 429, "message": "API rate limit exceeded"}}),
+        )
+        .with_header("Retry-After", "1"),
+        _ => MockResponse::ok_json(&json!({"next": null, "items": []})),
+    })
+    .await;
+    let (hook, blocks) = block_recorder();
+    let client = SpotifyClient::with_base_url(&base_url, "test-token")
+        .expect("build client")
+        .with_retry_policy(RetryPolicy::PATIENT)
+        .with_budget(QUICK_BUDGET)
+        .with_rate_block_hook(hook);
+
+    let started = Instant::now();
+    client
+        .list_user_playlists()
+        .await
+        .expect("the first 429 is waited out and retried once");
+    assert!(
+        started.elapsed() >= Duration::from_millis(900),
+        "the retry must wait for Retry-After: 1"
+    );
+
+    let err = client
+        .list_user_playlists()
+        .await
+        .expect_err("the second 429 of the run must stop it, even under the patient policy");
+    assert_eq!(err.code, ErrorCode::ERateLimited);
+    assert_eq!(
+        err.retry_after_s,
+        Some(2),
+        "the block lasts max(Retry-After, one budget window)"
+    );
+    assert_eq!(recorded.lock().expect("lock").len(), 3);
+
+    let again = client
+        .fetch_playlist_items("pl_after_stop")
+        .await
+        .expect_err("a stopped client must refuse every later request");
+    assert_eq!(again.code, ErrorCode::ERateLimited);
+    assert!(again.retry_after_s.is_some());
+    assert_eq!(
+        recorded.lock().expect("lock").len(),
+        3,
+        "no request may be sent after the stop"
+    );
+
+    let blocks = blocks.lock().expect("lock blocks");
+    let kinds: Vec<RateBlockKind> = blocks.iter().map(|b| b.kind).collect();
+    assert_eq!(
+        kinds,
+        [RateBlockKind::Pause, RateBlockKind::RepeatedRateLimit]
+    );
+    assert_eq!(blocks[0].retry_after_secs, 1);
+    assert_eq!(blocks[1].retry_after_secs, 2);
+    assert_eq!(blocks[1].upstream, "Spotify");
+    assert_eq!(blocks[1].context, "list playlists");
+    assert_eq!(blocks[1].requests_sent, 3);
+}
+
+#[tokio::test]
+async fn quota_exceeded_and_long_retry_after_stop_without_any_retry() {
+    let (quota_url, quota_recorded) = spawn_mock_server(|_idx, _req| {
+        MockResponse::json(
+            429,
+            "Too Many Requests",
+            &json!({"error": {
+                "status": 429,
+                "message": "Too many requests",
+                "reason": "QUOTA_EXCEEDED"
+            }}),
+        )
+        .with_header("Retry-After", "1")
+    })
+    .await;
+    let (hook, blocks) = block_recorder();
+    let client = SpotifyClient::with_base_url(&quota_url, "test-token")
+        .expect("build client")
+        .with_retry_policy(RetryPolicy::PATIENT)
+        .with_rate_block_hook(hook);
+    let err = client
+        .get_artists(&["artist_a".to_owned()])
+        .await
+        .expect_err("a quota 429 must never be retried, however short its Retry-After");
+    assert_eq!(err.code, ErrorCode::EQuota);
+    assert_eq!(err.retry_after_s, Some(1));
+    let again = client
+        .get_artists(&["artist_b".to_owned()])
+        .await
+        .expect_err("the client stays stopped after a quota 429");
+    assert_eq!(again.code, ErrorCode::EQuota);
+    assert_eq!(quota_recorded.lock().expect("lock").len(), 1);
+    {
+        let blocks = blocks.lock().expect("lock blocks");
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].kind, RateBlockKind::QuotaExceeded);
+        assert_eq!(blocks[0].context, "get artists");
+    }
+
+    // The 2026-12-09 lockout: an ordinary 429 with `Retry-After: 86331`.
+    let (long_url, long_recorded) = spawn_mock_server(|_idx, _req| {
+        MockResponse::json(
+            429,
+            "Too Many Requests",
+            &json!({"error": {"status": 429, "message": "Too many requests"}}),
+        )
+        .with_header("Retry-After", "86331")
+    })
+    .await;
+    let (hook, blocks) = block_recorder();
+    let client = SpotifyClient::with_base_url(&long_url, "test-token")
+        .expect("build client")
+        .with_retry_policy(RetryPolicy::PATIENT)
+        .with_rate_block_hook(hook);
+    let started = Instant::now();
+    let err = client
+        .get_artists(&["artist_a".to_owned()])
+        .await
+        .expect_err("a day-long Retry-After must fail at once");
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert_eq!(err.code, ErrorCode::ERateLimited);
+    assert_eq!(err.retry_after_s, Some(86_331));
+    assert_eq!(long_recorded.lock().expect("lock").len(), 1);
+    let blocks = blocks.lock().expect("lock blocks");
+    assert_eq!(blocks.len(), 1);
+    assert_eq!(blocks[0].kind, RateBlockKind::LongRetryAfter);
+    assert_eq!(blocks[0].retry_after_secs, 86_331);
 }
 
 #[tokio::test]
@@ -451,7 +665,9 @@ async fn a_rate_limit_spaces_out_every_later_request() {
         }
     })
     .await;
-    let limited = SpotifyClient::with_base_url(&limited_url, "test-token").expect("build client");
+    let limited = SpotifyClient::with_base_url(&limited_url, "test-token")
+        .expect("build client")
+        .with_budget(QUICK_BUDGET);
     limited
         .list_user_playlists()
         .await
@@ -464,11 +680,11 @@ async fn a_rate_limit_spaces_out_every_later_request() {
 
     assert!(
         calm_elapsed.as_millis() < 200,
-        "without a 429 the client must not pace: {calm_elapsed:?}"
+        "a short command fits in the burst and must not wait: {calm_elapsed:?}"
     );
     assert!(
-        limited_elapsed.as_millis() >= 600,
-        "after a 429 requests must start ~250 ms apart: {limited_elapsed:?}"
+        limited_elapsed.as_millis() >= 380,
+        "after a 429 the burst is gone and starts are 133 ms apart (twice the 66 ms spacing): {limited_elapsed:?}"
     );
     assert_eq!(limited_recorded.lock().expect("lock").len(), 5);
 }

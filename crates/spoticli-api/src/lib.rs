@@ -9,12 +9,14 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use spoticli_core::{AudioFeatures, ErrorCode, ItemKind, Result, SpotiError};
 
-/// Verified 2026 Spotify Web API Development Mode protocol limits.
-pub const PLAYLIST_ITEMS_READ_LIMIT: usize = 50;
-pub const PLAYLIST_ITEMS_WRITE_LIMIT: usize = 100;
-pub const LIBRARY_URIS_BATCH_LIMIT: usize = 40;
-pub const CATALOG_SEARCH_DEV_LIMIT: usize = 10;
-pub const RECCOBEATS_BATCH_LIMIT: usize = 40;
+pub mod limits;
+
+pub use limits::{
+    ARTISTS_BATCH_LIMIT, CATALOG_SEARCH_DEV_LIMIT, GENRE_PROBE_BATCH, LIBRARY_URIS_BATCH_LIMIT,
+    PLAYLIST_ITEMS_READ_LIMIT, PLAYLIST_ITEMS_WRITE_LIMIT, PLAYLIST_MAX_ITEMS,
+    PLAYLISTS_PAGE_LIMIT, QuotaBucket, RECCOBEATS_BATCH_LIMIT, SAVED_TRACKS_PAGE_LIMIT,
+    TOKEN_REFRESH_MARGIN_SECS,
+};
 
 pub const SPOTIFY_API_BASE_URL: &str = "https://api.spotify.com/v1";
 pub const SPOTIFY_ACCOUNTS_BASE_URL: &str = "https://accounts.spotify.com";
@@ -25,24 +27,127 @@ const STREAMING_PLAY_THRESHOLD_MS: u64 = 30_000;
 /// How long a client waits out rate limits and transient failures before giving up.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RetryPolicy {
-    /// Automatic retries per request: 429s always, 5xx and dropped connections only for
-    /// requests that are safe to send twice.
+    /// Automatic retries per request after a 5xx or a dropped connection, only for requests
+    /// that are safe to send twice. A 429 does not use this count: the first one in a run is
+    /// waited out and retried once, the second one stops the run (see [`RateBlockKind`]).
     pub max_retries: usize,
     /// Longest single pause the client accepts; a longer `Retry-After` fails with
     /// `E_RATE_LIMITED` and its `retry_after`.
     pub max_wait_secs: u64,
 }
 
+/// Proactive request budget for one upstream: at most `max_requests` requests start in any
+/// rolling `window`. Up to `burst` requests may start back to back; after that, starts are
+/// spaced `window / (max_requests - burst)` apart, so short commands stay fast and long runs
+/// send an even stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RequestBudget {
+    pub max_requests: u32,
+    pub window: Duration,
+    pub burst: u32,
+}
+
+impl RequestBudget {
+    /// Spotify Web API: 60 requests per rolling 30 s (10 back to back, then one every 600 ms).
+    /// The numbers and their evidence are in [`limits`].
+    pub const SPOTIFY: Self = Self {
+        max_requests: limits::SPOTIFY_REQUESTS_PER_WINDOW,
+        window: Duration::from_secs(limits::SPOTIFY_WINDOW_SECS),
+        burst: limits::SPOTIFY_BURST,
+    };
+    /// `ReccoBeats`: 120 requests per rolling 30 s (10 back to back, then one every 273 ms).
+    /// The numbers and their evidence are in [`limits`].
+    pub const RECCOBEATS: Self = Self {
+        max_requests: limits::RECCOBEATS_REQUESTS_PER_WINDOW,
+        window: Duration::from_secs(limits::RECCOBEATS_WINDOW_SECS),
+        burst: limits::RECCOBEATS_BURST,
+    };
+
+    /// The same window with another request count; the burst never exceeds half of it.
+    #[must_use]
+    pub fn with_max_requests(self, max_requests: u32) -> Self {
+        let max_requests = max_requests.max(1);
+        Self {
+            max_requests,
+            window: self.window,
+            burst: self.burst.min(max_requests / 2),
+        }
+    }
+
+    fn effective_burst(self) -> u32 {
+        self.burst
+            .clamp(1, self.max_requests.saturating_sub(1).max(1))
+    }
+
+    /// Spacing between request starts once the burst is spent.
+    pub fn interval(self) -> Duration {
+        let paced = self
+            .max_requests
+            .saturating_sub(self.effective_burst())
+            .max(1);
+        self.window / paced
+    }
+
+    fn tolerance(self) -> Duration {
+        self.interval() * (self.effective_burst() - 1)
+    }
+}
+
+/// Why an upstream told the client to stop sending requests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RateBlockKind {
+    /// First 429 of the run with a short `Retry-After`: the client waits and retries once.
+    Pause,
+    /// 429 with `"reason": "QUOTA_EXCEEDED"`: Spotify says to stop and not retry automatically.
+    QuotaExceeded,
+    /// `Retry-After` longer than [`RetryPolicy::max_wait_secs`].
+    LongRetryAfter,
+    /// Second 429 of the run: the budget is wrong or a penalty is building, so the run stops.
+    RepeatedRateLimit,
+}
+
+impl RateBlockKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pause => "pause",
+            Self::QuotaExceeded => "quota_exceeded",
+            Self::LongRetryAfter => "long_retry_after",
+            Self::RepeatedRateLimit => "repeated_429",
+        }
+    }
+}
+
+/// A period during which no request may be sent to `upstream`. Reported through a
+/// [`RateBlockHook`] the moment the 429 arrives, so the caller can record it durably.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RateBlock {
+    pub upstream: &'static str,
+    pub kind: RateBlockKind,
+    pub retry_after_secs: u64,
+    /// The request that received the 429, such as `get artist`.
+    pub context: String,
+    /// Requests this client had sent to the upstream when the 429 arrived.
+    pub requests_sent: u64,
+}
+
+/// Callback that records a [`RateBlock`] (the CLI writes it to the mirror).
+pub type RateBlockHook = std::sync::Arc<dyn Fn(&RateBlock) + Send + Sync>;
+
+/// Called before every Spotify request, retries included, with the request's quota bucket and
+/// its cost in quota units. `Ok` means the caller counted the units and the request may go;
+/// an error refuses the request before it is sent (the CLI's daily quota ledger).
+pub type QuotaGate = std::sync::Arc<dyn Fn(QuotaBucket, u64) -> Result<()> + Send + Sync>;
+
 impl RetryPolicy {
     /// Fails fast: short interactive commands return `retry_after` to the caller.
     pub const FAIL_FAST: Self = Self {
         max_retries: 2,
-        max_wait_secs: 2,
+        max_wait_secs: limits::FAIL_FAST_MAX_WAIT_SECS,
     };
     /// Waits out rate limits during long, resumable runs (`sync`, `enrich`, `plan apply`).
     pub const PATIENT: Self = Self {
         max_retries: 8,
-        max_wait_secs: 300,
+        max_wait_secs: limits::PATIENT_MAX_WAIT_SECS,
     };
 }
 
@@ -57,60 +162,116 @@ enum Replay {
     RateLimitOnly,
 }
 
-const THROTTLE_MIN_GAP: Duration = Duration::from_millis(250);
-const THROTTLE_MAX_GAP: Duration = Duration::from_secs(5);
-
-/// Paces requests to one upstream. A 429 holds every request until `Retry-After` has passed and
-/// doubles the spacing between request starts (250 ms up to 5 s); each success shrinks it by 1%,
-/// so a long run settles just under the upstream's limit.
-#[derive(Debug, Default)]
-struct Throttle {
-    state: std::sync::Mutex<ThrottleState>,
+/// The upstream stopped this run: every later request fails without being sent.
+#[derive(Debug, Clone)]
+struct Stop {
+    code: ErrorCode,
+    message: String,
+    until: tokio::time::Instant,
 }
 
-#[derive(Debug, Default)]
-struct ThrottleState {
-    next_start: Option<tokio::time::Instant>,
-    gap: Duration,
+impl Stop {
+    fn to_error(&self, now: tokio::time::Instant) -> SpotiError {
+        SpotiError::new(self.code, self.message.clone())
+            .with_retry_after(self.until.saturating_duration_since(now).as_secs())
+    }
 }
 
-impl Throttle {
-    fn lock(&self) -> std::sync::MutexGuard<'_, ThrottleState> {
+/// Paces requests to one upstream inside a [`RequestBudget`] before any 429 arrives. The first
+/// 429 of a run holds every request until `Retry-After` has passed, removes the burst and
+/// doubles the spacing for the rest of the run. A stop is final for this client.
+#[derive(Debug)]
+struct Pacer {
+    budget: RequestBudget,
+    state: std::sync::Mutex<PacerState>,
+    sent: std::sync::atomic::AtomicU64,
+}
+
+#[derive(Debug)]
+struct PacerState {
+    /// Start of the next evenly spaced slot (GCRA theoretical arrival time).
+    next_slot: Option<tokio::time::Instant>,
+    interval: Duration,
+    /// How far ahead of `next_slot` a request may start: this is what allows the burst.
+    tolerance: Duration,
+    /// No request starts before this (a `Retry-After` or backoff pause).
+    hold_until: Option<tokio::time::Instant>,
+    rate_limit_hits: u32,
+    stopped: Option<Stop>,
+}
+
+impl Pacer {
+    fn new(budget: RequestBudget) -> Self {
+        Self {
+            budget,
+            state: std::sync::Mutex::new(PacerState {
+                next_slot: None,
+                interval: budget.interval(),
+                tolerance: budget.tolerance(),
+                hold_until: None,
+                rate_limit_hits: 0,
+                stopped: None,
+            }),
+            sent: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, PacerState> {
         self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    async fn wait_turn(&self) {
-        let start = {
-            let mut st = self.lock();
-            let now = tokio::time::Instant::now();
-            let start = st.next_start.map_or(now, |at| at.max(now));
-            st.next_start = Some(start + st.gap);
-            start
-        };
-        tokio::time::sleep_until(start).await;
+    fn sent(&self) -> u64 {
+        self.sent.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Claims a request start at `now` (`Ok(None)`), or returns the instant to sleep until
+    /// before asking again. Claiming at the real start time, after the sleep, keeps the window
+    /// bound exact even when a timer fires late.
+    fn try_start(&self, now: tokio::time::Instant) -> Result<Option<tokio::time::Instant>> {
+        let mut st = self.lock();
+        if let Some(stop) = &st.stopped {
+            return Err(stop.to_error(now));
+        }
+        let slot = st
+            .next_slot
+            .map_or(now, |slot| slot.checked_sub(st.tolerance).unwrap_or(now));
+        let earliest = st.hold_until.map_or(slot, |hold| hold.max(slot));
+        if earliest > now {
+            return Ok(Some(earliest));
+        }
+        st.next_slot = Some(st.next_slot.map_or(now, |slot| slot.max(now)) + st.interval);
+        self.sent.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(None)
+    }
+
+    async fn wait_turn(&self) -> Result<()> {
+        while let Some(at) = self.try_start(tokio::time::Instant::now())? {
+            tokio::time::sleep_until(at).await;
+        }
+        Ok(())
     }
 
     fn pause(&self, wait: Duration) {
         let mut st = self.lock();
         let until = tokio::time::Instant::now() + wait;
-        st.next_start = Some(st.next_start.map_or(until, |at| at.max(until)));
+        st.hold_until = Some(st.hold_until.map_or(until, |at| at.max(until)));
     }
 
-    fn slow_down(&self) {
+    /// Records a 429: holds requests for `wait`, drops the burst, doubles the spacing.
+    /// Returns how many 429s this run has seen.
+    fn rate_limited(&self, wait: Duration) -> u32 {
+        self.pause(wait);
         let mut st = self.lock();
-        st.gap = (st.gap * 2).clamp(THROTTLE_MIN_GAP, THROTTLE_MAX_GAP);
+        st.rate_limit_hits += 1;
+        st.tolerance = Duration::ZERO;
+        st.interval *= 2;
+        st.rate_limit_hits
     }
 
-    fn speed_up(&self) {
-        let mut st = self.lock();
-        let gap = st.gap.saturating_sub(st.gap / 100);
-        st.gap = if gap < Duration::from_millis(10) {
-            Duration::ZERO
-        } else {
-            gap
-        };
+    fn stop(&self, stop: Stop) {
+        self.lock().stopped = Some(stop);
     }
 }
 
@@ -121,68 +282,199 @@ fn parse_retry_after(resp: &reqwest::Response) -> Option<u64> {
         .and_then(|s| s.trim().parse::<u64>().ok())
 }
 
-/// Sends one request through `throttle`. Waits out 429s (`Retry-After`, else 1 s, 2 s, 4 s ...),
-/// and for [`Replay::Safe`] requests also retries 5xx responses and dropped connections with the
-/// same backoff. Returns the first non-retried response; the caller maps its status.
-async fn send_paced<F>(
-    throttle: &Throttle,
+/// Spotify marks an exhausted quota with `{"error": {"reason": "QUOTA_EXCEEDED"}}` (July 2026);
+/// a plain rate limit has no `reason`.
+fn is_quota_exceeded(body: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| {
+            v.pointer("/error/reason")
+                .and_then(serde_json::Value::as_str)
+                .map(|reason| reason == "QUOTA_EXCEEDED")
+        })
+        .unwrap_or(false)
+}
+
+/// One upstream's pacing state and 429 policy. Clones share the pacer: the upstream limits the
+/// app, not one client value.
+#[derive(Clone)]
+struct Channel {
+    upstream: &'static str,
+    pacer: std::sync::Arc<Pacer>,
     retry: RetryPolicy,
-    upstream: &str,
-    context: &str,
-    replay: Replay,
-    mut build_req: F,
-) -> Result<reqwest::Response>
-where
-    F: FnMut() -> reqwest::RequestBuilder,
-{
-    let backoff_secs = |attempt: usize| (1u64 << attempt.min(8)).min(retry.max_wait_secs);
-    let mut attempt = 0usize;
-    loop {
-        throttle.wait_turn().await;
-        let can_retry = attempt < retry.max_retries;
-        let (wait_secs, reason) = match build_req().send().await {
-            Ok(resp) if resp.status().as_u16() == 429 => {
-                throttle.slow_down();
-                let wait = parse_retry_after(&resp).unwrap_or_else(|| backoff_secs(attempt));
-                if !can_retry || wait > retry.max_wait_secs {
-                    return Err(SpotiError::new(
-                        ErrorCode::ERateLimited,
-                        format!(
-                            "{upstream} rate limit reached during {context} (retry after {wait}s)"
-                        ),
-                    )
-                    .with_retry_after(wait));
-                }
-                let _ = resp.bytes().await;
-                (wait, "rate limit")
+    on_block: Option<RateBlockHook>,
+    quota_gate: Option<QuotaGate>,
+}
+
+impl std::fmt::Debug for Channel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Channel")
+            .field("upstream", &self.upstream)
+            .field("pacer", &self.pacer)
+            .field("retry", &self.retry)
+            .field("has_block_hook", &self.on_block.is_some())
+            .field("has_quota_gate", &self.quota_gate.is_some())
+            .finish()
+    }
+}
+
+impl Channel {
+    fn new(upstream: &'static str, budget: RequestBudget, retry: RetryPolicy) -> Self {
+        Self {
+            upstream,
+            pacer: std::sync::Arc::new(Pacer::new(budget)),
+            retry,
+            on_block: None,
+            quota_gate: None,
+        }
+    }
+
+    fn report(&self, kind: RateBlockKind, retry_after_secs: u64, context: &str) {
+        if let Some(hook) = &self.on_block {
+            hook(&RateBlock {
+                upstream: self.upstream,
+                kind,
+                retry_after_secs,
+                context: context.to_owned(),
+                requests_sent: self.pacer.sent(),
+            });
+        }
+    }
+
+    /// Ends the run for this upstream and returns the error every later request also gets.
+    fn stop(&self, kind: RateBlockKind, wait_secs: u64, context: &str) -> SpotiError {
+        let upstream = self.upstream;
+        let (code, block_secs, message) = match kind {
+            RateBlockKind::QuotaExceeded => (
+                ErrorCode::EQuota,
+                wait_secs,
+                format!(
+                    "{upstream} quota exceeded during {context} (QUOTA_EXCEEDED); blocked for {wait_secs}s"
+                ),
+            ),
+            RateBlockKind::RepeatedRateLimit => {
+                // At least one full window, so the next run starts with a clean one.
+                let block = wait_secs.max(self.pacer.budget.window.as_secs());
+                (
+                    ErrorCode::ERateLimited,
+                    block,
+                    format!(
+                        "{upstream} answered 429 twice in this run (last during {context}); stopped instead of retrying (retry after {block}s)"
+                    ),
+                )
             }
-            Ok(resp) if resp.status().is_server_error() && replay == Replay::Safe && can_retry => {
-                let _ = resp.bytes().await;
-                (backoff_secs(attempt), "server error")
-            }
-            Ok(resp) => {
-                if resp.status().is_success() {
-                    throttle.speed_up();
-                }
-                return Ok(resp);
-            }
-            Err(_) if replay == Replay::Safe && can_retry => {
-                (backoff_secs(attempt), "connection error")
-            }
-            Err(err) => {
-                return Err(SpotiError::new(
-                    ErrorCode::ENetwork,
-                    format!("{context} failed: {err}"),
-                ));
-            }
+            RateBlockKind::Pause | RateBlockKind::LongRetryAfter => (
+                ErrorCode::ERateLimited,
+                wait_secs,
+                format!(
+                    "{upstream} rate limit reached during {context} (retry after {wait_secs}s)"
+                ),
+            ),
         };
-        throttle.pause(Duration::from_secs(wait_secs));
-        attempt += 1;
-        if wait_secs >= 2 {
-            eprintln!(
-                "spoticli: {upstream} {reason} during {context}; waiting {wait_secs}s (retry {attempt}/{})",
-                retry.max_retries
-            );
+        self.pacer.stop(Stop {
+            code,
+            message: message.clone(),
+            until: tokio::time::Instant::now() + Duration::from_secs(block_secs),
+        });
+        self.report(kind, block_secs, context);
+        SpotiError::new(code, message).with_retry_after(block_secs)
+    }
+
+    /// Sends one request inside the budget. 429 rule: a quota 429 or a `Retry-After` above
+    /// `max_wait_secs` stops the run at once; the first ordinary 429 is waited out
+    /// (`Retry-After`, else 1 s) and retried once; the second 429 of the run stops it. For
+    /// [`Replay::Safe`] requests a 5xx or a dropped connection is retried with 1 s, 2 s, 4 s ...
+    /// backoff. Returns the first non-retried response; the caller maps its status.
+    ///
+    /// `quota` is the request's bucket and cost for the [`QuotaGate`]. The gate runs before
+    /// every attempt, so a retry is counted like the request it repeats.
+    async fn send<F>(
+        &self,
+        context: &str,
+        quota: Option<(QuotaBucket, u64)>,
+        replay: Replay,
+        mut build_req: F,
+    ) -> Result<reqwest::Response>
+    where
+        F: FnMut() -> reqwest::RequestBuilder,
+    {
+        let retry = self.retry;
+        let upstream = self.upstream;
+        let backoff_secs = |attempt: usize| (1u64 << attempt.min(8)).min(retry.max_wait_secs);
+        let mut attempt = 0usize;
+        loop {
+            if let (Some(gate), Some((bucket, units))) = (&self.quota_gate, quota) {
+                gate(bucket, units)?;
+            }
+            self.pacer.wait_turn().await?;
+            let can_retry = attempt < retry.max_retries;
+            let wait_secs = match build_req().send().await {
+                Ok(resp) if resp.status().as_u16() == 429 => {
+                    let retry_after = parse_retry_after(&resp);
+                    let quota = is_quota_exceeded(&resp.text().await.unwrap_or_default());
+                    let wait = retry_after.unwrap_or_else(|| {
+                        if quota {
+                            limits::QUOTA_FALLBACK_WAIT_SECS
+                        } else {
+                            backoff_secs(attempt)
+                        }
+                    });
+                    let hits = self.pacer.rate_limited(Duration::from_secs(wait));
+                    let stop_kind = if quota {
+                        Some(RateBlockKind::QuotaExceeded)
+                    } else if hits > limits::RATE_LIMIT_RETRIES_PER_RUN {
+                        Some(RateBlockKind::RepeatedRateLimit)
+                    } else if wait > retry.max_wait_secs {
+                        Some(RateBlockKind::LongRetryAfter)
+                    } else {
+                        None
+                    };
+                    if let Some(kind) = stop_kind {
+                        return Err(self.stop(kind, wait, context));
+                    }
+                    if wait > 0 {
+                        self.report(RateBlockKind::Pause, wait, context);
+                    }
+                    eprintln!(
+                        "spoticli: {upstream} rate limit during {context}; waiting {wait}s, then one retry at half speed (a second 429 stops the run)"
+                    );
+                    wait
+                }
+                Ok(resp)
+                    if resp.status().is_server_error() && replay == Replay::Safe && can_retry =>
+                {
+                    let _ = resp.bytes().await;
+                    let wait = backoff_secs(attempt);
+                    if wait >= 2 {
+                        eprintln!(
+                            "spoticli: {upstream} server error during {context}; waiting {wait}s (retry {}/{})",
+                            attempt + 1,
+                            retry.max_retries
+                        );
+                    }
+                    wait
+                }
+                Ok(resp) => return Ok(resp),
+                Err(_) if replay == Replay::Safe && can_retry => {
+                    let wait = backoff_secs(attempt);
+                    if wait >= 2 {
+                        eprintln!(
+                            "spoticli: {upstream} connection error during {context}; waiting {wait}s (retry {}/{})",
+                            attempt + 1,
+                            retry.max_retries
+                        );
+                    }
+                    wait
+                }
+                Err(err) => {
+                    return Err(SpotiError::new(
+                        ErrorCode::ENetwork,
+                        format!("{context} failed: {err}"),
+                    ));
+                }
+            };
+            self.pacer.pause(Duration::from_secs(wait_secs));
+            attempt += 1;
         }
     }
 }
@@ -378,7 +670,7 @@ impl AccountsClient {
 
 fn build_http_client() -> Result<reqwest::Client> {
     reqwest::Client::builder()
-        .timeout(Duration::from_secs(20))
+        .timeout(Duration::from_secs(limits::HTTP_TIMEOUT_SECS))
         .build()
         .map_err(|err| {
             SpotiError::new(
@@ -445,9 +737,7 @@ pub struct SpotifyClient {
     access_token: std::sync::Arc<std::sync::RwLock<String>>,
     refresher: Option<TokenRefresher>,
     refresh_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
-    retry: RetryPolicy,
-    /// Shared by clones: Spotify limits the app, not one client value.
-    throttle: std::sync::Arc<Throttle>,
+    channel: Channel,
 }
 
 impl std::fmt::Debug for SpotifyClient {
@@ -457,8 +747,7 @@ impl std::fmt::Debug for SpotifyClient {
             .field("base_url", &self.base_url)
             .field("access_token", &"<redacted>")
             .field("has_refresher", &self.refresher.is_some())
-            .field("retry", &self.retry)
-            .field("throttle", &self.throttle)
+            .field("channel", &self.channel)
             .finish_non_exhaustive()
     }
 }
@@ -470,7 +759,7 @@ pub struct UserProfile {
     pub display_name: Option<String>,
 }
 
-/// `GET /artists/{id}` subset used for genre tags.
+/// Artist object subset used for genre tags.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArtistInfo {
     pub id: String,
@@ -478,6 +767,18 @@ pub struct ArtistInfo {
     #[serde(default)]
     pub genres: Vec<String>,
 }
+
+/// `GET /artists?ids=` response: one entry per requested ID, `null` for an unknown one.
+#[derive(Debug, Deserialize)]
+struct SpotifyArtistsBatch {
+    #[serde(default)]
+    artists: Vec<Option<ArtistInfo>>,
+}
+
+/// Quota cost of one library or playlist read request.
+const READ: (QuotaBucket, u64) = (QuotaBucket::Read, 1);
+/// Quota cost of one write request.
+const WRITE: (QuotaBucket, u64) = (QuotaBucket::Write, 1);
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct CreatePlaylistResponse {
@@ -771,15 +1072,41 @@ impl SpotifyClient {
             access_token: std::sync::Arc::new(std::sync::RwLock::new(access_token.into())),
             refresher: None,
             refresh_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
-            retry: RetryPolicy::FAIL_FAST,
-            throttle: std::sync::Arc::default(),
+            channel: Channel::new("Spotify", RequestBudget::SPOTIFY, RetryPolicy::FAIL_FAST),
         })
     }
 
     #[must_use]
     pub fn with_retry_policy(mut self, retry: RetryPolicy) -> Self {
-        self.retry = retry;
+        self.channel.retry = retry;
         self
+    }
+
+    /// Replaces the request budget ([`RequestBudget::SPOTIFY`] by default). Call it before the
+    /// first request: it starts a fresh pacer.
+    #[must_use]
+    pub fn with_budget(mut self, budget: RequestBudget) -> Self {
+        self.channel.pacer = std::sync::Arc::new(Pacer::new(budget));
+        self
+    }
+
+    /// Reports every 429 pause and stop to `hook` as it happens.
+    #[must_use]
+    pub fn with_rate_block_hook(mut self, hook: RateBlockHook) -> Self {
+        self.channel.on_block = Some(hook);
+        self
+    }
+
+    /// Asks `gate` before every request, retries included (the CLI's daily quota ledger).
+    #[must_use]
+    pub fn with_quota_gate(mut self, gate: QuotaGate) -> Self {
+        self.channel.quota_gate = Some(gate);
+        self
+    }
+
+    /// Requests this client and its clones have sent to Spotify, retries included.
+    pub fn requests_sent(&self) -> u64 {
+        self.channel.pacer.sent()
     }
 
     #[must_use]
@@ -806,19 +1133,49 @@ impl SpotifyClient {
     pub async fn current_user(&self) -> Result<UserProfile> {
         let url = format!("{}/me", self.base_url);
         let resp = self
-            .send_with_backoff("get current user", Replay::Safe, || self.http.get(&url))
+            .send_with_backoff("get current user", READ, Replay::Safe, || {
+                self.http.get(&url)
+            })
             .await?;
         Self::decode_response(resp).await
     }
 
-    /// Fetches one artist via `GET /artists/{id}` (the batch `GET /artists` endpoint was
-    /// removed for Development Mode in February 2026).
-    pub async fn get_artist(&self, artist_id: &str) -> Result<ArtistInfo> {
-        let url = format!("{}/artists/{}", self.base_url, url_encode(artist_id));
+    /// Fetches up to [`ARTISTS_BATCH_LIMIT`] (50) artists in one request via
+    /// `GET /artists?ids=`. Spotify removed this endpoint for Development Mode apps in
+    /// February 2026 and listed it again for the Personal tier on 2026-12-08. One request
+    /// counts once against the rate limit, but each ID costs one quota unit.
+    ///
+    /// The result has one entry per requested ID, in order; `None` marks an ID the catalog
+    /// does not know. `genres` can be empty for every artist: the live run of 2026-12-09 got
+    /// `genres: []` for all 601 artists it fetched.
+    pub async fn get_artists(&self, artist_ids: &[String]) -> Result<Vec<Option<ArtistInfo>>> {
+        if artist_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        if artist_ids.len() > ARTISTS_BATCH_LIMIT {
+            return Err(SpotiError::new(
+                ErrorCode::EBadArg,
+                format!("Spotify accepts at most {ARTISTS_BATCH_LIMIT} artist ids per request"),
+            ));
+        }
+        let ids = artist_ids
+            .iter()
+            .map(|id| url_encode(id))
+            .collect::<Vec<_>>()
+            .join(",");
+        let url = format!("{}/artists?ids={ids}", self.base_url);
+        let quota = (QuotaBucket::Catalog, artist_ids.len() as u64);
         let resp = self
-            .send_with_backoff("get artist", Replay::Safe, || self.http.get(&url))
+            .send_with_backoff("get artists", quota, Replay::Safe, || self.http.get(&url))
             .await?;
-        Self::decode_response(resp).await
+        let batch: SpotifyArtistsBatch = Self::decode_response(resp).await?;
+        let mut by_id: BTreeMap<String, ArtistInfo> = batch
+            .artists
+            .into_iter()
+            .flatten()
+            .map(|artist| (artist.id.clone(), artist))
+            .collect();
+        Ok(artist_ids.iter().map(|id| by_id.remove(id)).collect())
     }
 
     /// Lists all playlists visible to the authenticated user via paginated `GET /me/playlists`.
@@ -828,11 +1185,11 @@ impl SpotifyClient {
 
         loop {
             let url = format!(
-                "{}/me/playlists?limit={PLAYLIST_ITEMS_READ_LIMIT}&offset={offset}",
+                "{}/me/playlists?limit={PLAYLISTS_PAGE_LIMIT}&offset={offset}",
                 self.base_url
             );
             let resp = self
-                .send_with_backoff("list playlists", Replay::Safe, || self.http.get(&url))
+                .send_with_backoff("list playlists", READ, Replay::Safe, || self.http.get(&url))
                 .await?;
             let page: SpotifyPage<Option<SpotifyPlaylistItem>> =
                 Self::decode_response(resp).await?;
@@ -885,7 +1242,9 @@ impl SpotifyClient {
                 self.base_url
             );
             let resp = self
-                .send_with_backoff("fetch playlist items", Replay::Safe, || self.http.get(&url))
+                .send_with_backoff("fetch playlist items", READ, Replay::Safe, || {
+                    self.http.get(&url)
+                })
                 .await?;
             if resp.status().as_u16() == 403 {
                 return Ok(RemotePlaylistItemsOutcome::Restricted);
@@ -937,7 +1296,7 @@ impl SpotifyClient {
                 body.insert("position".to_owned(), serde_json::json!(pos + inserted));
             }
             let resp = self
-                .send_with_backoff("add playlist items", Replay::RateLimitOnly, || {
+                .send_with_backoff("add playlist items", WRITE, Replay::RateLimitOnly, || {
                     self.http.post(&url).json(&body)
                 })
                 .await?;
@@ -982,9 +1341,12 @@ impl SpotifyClient {
                 );
             }
             let resp = self
-                .send_with_backoff("delete playlist items", Replay::RateLimitOnly, || {
-                    self.http.delete(&url).json(&body)
-                })
+                .send_with_backoff(
+                    "delete playlist items",
+                    WRITE,
+                    Replay::RateLimitOnly,
+                    || self.http.delete(&url).json(&body),
+                )
                 .await?;
             if let Some(snap) = Self::decode_snapshot_response(resp).await? {
                 if track_snapshot {
@@ -1020,9 +1382,12 @@ impl SpotifyClient {
         }
 
         let resp = self
-            .send_with_backoff("reorder playlist items", Replay::RateLimitOnly, || {
-                self.http.put(&url).json(&body)
-            })
+            .send_with_backoff(
+                "reorder playlist items",
+                WRITE,
+                Replay::RateLimitOnly,
+                || self.http.put(&url).json(&body),
+            )
             .await?;
         Self::decode_snapshot_response(resp).await
     }
@@ -1055,7 +1420,7 @@ impl SpotifyClient {
         let encoded_id = url_encode(playlist_id);
         let url = format!("{}/playlists/{encoded_id}", self.base_url);
         let resp = self
-            .send_with_backoff("update playlist details", Replay::Safe, || {
+            .send_with_backoff("update playlist details", WRITE, Replay::Safe, || {
                 self.http.put(&url).json(&body)
             })
             .await?;
@@ -1075,11 +1440,13 @@ impl SpotifyClient {
 
         loop {
             let url = format!(
-                "{}/me/tracks?limit={PLAYLIST_ITEMS_READ_LIMIT}&offset={offset}",
+                "{}/me/tracks?limit={SAVED_TRACKS_PAGE_LIMIT}&offset={offset}",
                 self.base_url
             );
             let resp = self
-                .send_with_backoff("fetch liked tracks", Replay::Safe, || self.http.get(&url))
+                .send_with_backoff("fetch liked tracks", READ, Replay::Safe, || {
+                    self.http.get(&url)
+                })
                 .await?;
             let page: SpotifyPage<SpotifyPlaylistEntry> = Self::decode_response(resp).await?;
             if let Some(total) = page.total {
@@ -1131,7 +1498,7 @@ impl SpotifyClient {
             "public": public,
         });
         let resp = self
-            .send_with_backoff("create playlist", Replay::RateLimitOnly, || {
+            .send_with_backoff("create playlist", WRITE, Replay::RateLimitOnly, || {
                 self.http.post(&url).json(&body)
             })
             .await?;
@@ -1150,7 +1517,7 @@ impl SpotifyClient {
                 .join(",");
             let url = format!("{}/me/library?uris={joined}", self.base_url);
             let resp = self
-                .send_with_backoff("library save", Replay::Safe, || self.http.put(&url))
+                .send_with_backoff("library save", WRITE, Replay::Safe, || self.http.put(&url))
                 .await?;
             Self::ensure_success(resp).await?;
             calls += 1;
@@ -1169,7 +1536,9 @@ impl SpotifyClient {
                 .join(",");
             let url = format!("{}/me/library?uris={joined}", self.base_url);
             let resp = self
-                .send_with_backoff("library remove", Replay::Safe, || self.http.delete(&url))
+                .send_with_backoff("library remove", WRITE, Replay::Safe, || {
+                    self.http.delete(&url)
+                })
                 .await?;
             Self::ensure_success(resp).await?;
             calls += 1;
@@ -1180,6 +1549,7 @@ impl SpotifyClient {
     async fn send_with_backoff<F>(
         &self,
         context: &str,
+        quota: (QuotaBucket, u64),
         replay: Replay,
         mut build_req: F,
     ) -> Result<reqwest::Response>
@@ -1187,18 +1557,13 @@ impl SpotifyClient {
         F: FnMut() -> reqwest::RequestBuilder,
     {
         let mut last_token = String::new();
-        let resp = send_paced(
-            &self.throttle,
-            self.retry,
-            "Spotify",
-            context,
-            replay,
-            || {
+        let resp = self
+            .channel
+            .send(context, Some(quota), replay, || {
                 last_token = self.current_token();
                 build_req().bearer_auth(&last_token)
-            },
-        )
-        .await?;
+            })
+            .await?;
 
         if resp.status().as_u16() == 401
             && let Some(refresher) = &self.refresher
@@ -1211,18 +1576,13 @@ impl SpotifyClient {
                     self.set_token(fresh);
                 }
             }
-            return send_paced(
-                &self.throttle,
-                self.retry,
-                "Spotify",
-                context,
-                replay,
-                || {
+            return self
+                .channel
+                .send(context, Some(quota), replay, || {
                     let token = self.current_token();
                     build_req().bearer_auth(&token)
-                },
-            )
-            .await;
+                })
+                .await;
         }
 
         Ok(resp)
@@ -1394,13 +1754,14 @@ pub fn parse_streaming_history_json(raw_json: &str) -> Result<Vec<StreamingTrack
     Ok(stats)
 }
 
-/// `ReccoBeats` audio-features client. It waits out rate limits like `RetryPolicy::PATIENT`,
-/// since only the resumable `enrich` run uses it.
+/// `ReccoBeats` audio-features client with its own request budget
+/// ([`RequestBudget::RECCOBEATS`]). It follows `RetryPolicy::PATIENT`, since only the resumable
+/// `enrich` run uses it.
 #[derive(Debug, Clone)]
 pub struct ReccoBeatsClient {
     http: reqwest::Client,
     base_url: String,
-    throttle: std::sync::Arc<Throttle>,
+    channel: Channel,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1425,8 +1786,31 @@ impl ReccoBeatsClient {
         Ok(Self {
             http: build_http_client()?,
             base_url: base_url.into().trim_end_matches('/').to_owned(),
-            throttle: std::sync::Arc::default(),
+            channel: Channel::new(
+                "ReccoBeats",
+                RequestBudget::RECCOBEATS,
+                RetryPolicy::PATIENT,
+            ),
         })
+    }
+
+    /// Replaces the request budget. Call it before the first request: it starts a fresh pacer.
+    #[must_use]
+    pub fn with_budget(mut self, budget: RequestBudget) -> Self {
+        self.channel.pacer = std::sync::Arc::new(Pacer::new(budget));
+        self
+    }
+
+    /// Reports every 429 pause and stop to `hook` as it happens.
+    #[must_use]
+    pub fn with_rate_block_hook(mut self, hook: RateBlockHook) -> Self {
+        self.channel.on_block = Some(hook);
+        self
+    }
+
+    /// Requests this client and its clones have sent to `ReccoBeats`, retries included.
+    pub fn requests_sent(&self) -> u64 {
+        self.channel.pacer.sent()
     }
 
     /// Fetches audio features for one batch of at most [`RECCOBEATS_BATCH_LIMIT`] Spotify track
@@ -1447,15 +1831,12 @@ impl ReccoBeatsClient {
             .collect::<Vec<_>>()
             .join(",");
         let url = format!("{}/audio-features?ids={ids_param}", self.base_url);
-        let resp = send_paced(
-            &self.throttle,
-            RetryPolicy::PATIENT,
-            "ReccoBeats",
-            "audio features lookup",
-            Replay::Safe,
-            || self.http.get(&url),
-        )
-        .await?;
+        let resp = self
+            .channel
+            .send("audio features lookup", None, Replay::Safe, || {
+                self.http.get(&url)
+            })
+            .await?;
         let status = resp.status().as_u16();
         if !resp.status().is_success() {
             let body = resp.text().await.unwrap_or_default();
@@ -1500,6 +1881,108 @@ fn extract_spotify_track_id_from_href(href: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Start times, in milliseconds from the first one, of `count` requests sent as fast as
+    /// `budget` allows on a simulated clock. `idle_ms(i)` is how long the caller does nothing
+    /// before request `i`; `rate_limited_at` marks one request as answered with a 429.
+    fn simulated_starts(
+        budget: RequestBudget,
+        count: usize,
+        idle_ms: impl Fn(usize) -> u64,
+        rate_limited_at: Option<usize>,
+    ) -> Vec<u128> {
+        let pacer = Pacer::new(budget);
+        let origin = tokio::time::Instant::now();
+        let mut now = origin;
+        let mut starts = Vec::with_capacity(count);
+        for idx in 0..count {
+            now += Duration::from_millis(idle_ms(idx));
+            while let Some(at) = pacer.try_start(now).expect("pacer is not stopped") {
+                now = at;
+            }
+            starts.push(now.duration_since(origin).as_millis());
+            if rate_limited_at == Some(idx) {
+                let mut st = pacer.lock();
+                st.rate_limit_hits += 1;
+                st.tolerance = Duration::ZERO;
+                st.interval *= 2;
+            }
+        }
+        starts
+    }
+
+    /// Most request starts inside any closed window of `window_ms`.
+    fn busiest_window(starts: &[u128], window_ms: u128) -> usize {
+        let mut busiest = 0usize;
+        let mut lo = 0usize;
+        for hi in 0..starts.len() {
+            while starts[hi] - starts[lo] > window_ms {
+                lo += 1;
+            }
+            busiest = busiest.max(hi - lo + 1);
+        }
+        busiest
+    }
+
+    #[test]
+    fn default_budgets_hold_in_every_rolling_window_for_the_2026_12_09_library() {
+        // Full sync of 213 playlists / 29,454 playlist tracks / 7,904 liked songs is about
+        // 865 Spotify requests; enrich is 737 ReccoBeats batches.
+        let spotify = simulated_starts(RequestBudget::SPOTIFY, 865, |_| 0, None);
+        assert_eq!(busiest_window(&spotify, 30_000), 60);
+        assert_eq!(spotify[9], 0, "the first 10 requests start back to back");
+        assert_eq!(spotify[10], 600, "then one request every 600 ms");
+        assert_eq!(*spotify.last().expect("starts"), 855 * 600);
+
+        let recco = simulated_starts(RequestBudget::RECCOBEATS, 737, |_| 0, None);
+        assert!(busiest_window(&recco, 30_000) <= 120);
+
+        // Stop-and-go callers (deterministic idle gaps of 0 to 45 s) regain the burst after a
+        // quiet spell but still never exceed the budget.
+        let bursty = simulated_starts(
+            RequestBudget::SPOTIFY,
+            5_000,
+            |idx| {
+                if idx % 97 == 0 {
+                    (idx as u64 * 7_919) % 45_000
+                } else {
+                    0
+                }
+            },
+            None,
+        );
+        assert!(busiest_window(&bursty, 30_000) <= 60);
+
+        // After a 429 the burst is gone and the spacing doubles for the rest of the run.
+        let slowed = simulated_starts(RequestBudget::SPOTIFY, 200, |_| 0, Some(40));
+        assert_eq!(slowed[42] - slowed[41], 1_200);
+        assert!(busiest_window(&slowed[41..], 30_000) <= 26);
+
+        // A tiny override keeps the bound too.
+        let tiny = simulated_starts(RequestBudget::SPOTIFY.with_max_requests(3), 50, |_| 0, None);
+        assert!(busiest_window(&tiny, 30_000) <= 3);
+    }
+
+    #[test]
+    fn a_run_larger_than_the_window_budget_paces_itself_inside_its_estimate() {
+        // 61: one request more than the window budget. 315: the write requests of the
+        // planned library reorganization (198 Liked Songs removals, 7 album saves, 100
+        // renames, 10 adds). 1,100: a full day of the total daily cap in one run.
+        let budget = RequestBudget::SPOTIFY;
+        for requests in [61_usize, 315, 1_100] {
+            let starts = simulated_starts(budget, requests, |_| 0, None);
+            assert!(
+                busiest_window(&starts, 30_000) <= 60,
+                "{requests} requests: no rolling 30 s may hold more than the budget"
+            );
+            // The CLI prints `requests x interval` as the expected duration. The run takes
+            // exactly that minus the 10 requests of the burst.
+            let estimate_ms = budget.interval().as_millis() * requests as u128;
+            let took_ms = *starts.last().expect("starts");
+            assert_eq!(took_ms, (requests as u128 - 10) * 600);
+            assert_eq!(estimate_ms - took_ms, 6_000);
+        }
+    }
 
     #[test]
     fn rejects_localhost_redirect_per_2026_oauth_rules() {

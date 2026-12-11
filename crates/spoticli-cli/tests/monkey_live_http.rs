@@ -133,13 +133,13 @@ struct MockState {
     retry_once_offset: Option<usize>,
     append_500_once: bool,
     drop_create_once: bool,
-    /// Artist ID -> genres served by `GET /artists/{id}`; other IDs answer 404.
+    /// Artist ID -> genres served by `GET /artists?ids=`; other IDs come back as `null`.
     artist_genres: BTreeMap<String, Vec<String>>,
     /// Track ID -> (tempo, energy, valence) served by the `ReccoBeats` route.
     features: BTreeMap<String, (f64, f64, f64)>,
     /// Liked Songs served by `GET /me/tracks` (newest first, like Spotify).
     liked_tracks: Vec<Value>,
-    /// Optional mid-run 401 trigger for `GET /artists/{id}`:
+    /// Optional mid-run 401 trigger for `GET /artists?ids=`:
     /// `(allowed_stale_calls, stale_bearer, fresh_bearer)`.
     /// Calls `<= allowed_stale_calls` succeed with `stale_bearer`; later calls return 401
     /// unless the request carries `fresh_bearer`.
@@ -318,7 +318,7 @@ fn handle_request(shared: &Arc<Mutex<MockState>>, request: &HttpRequest) -> Mock
         }))),
         ("POST", "/accounts/api/token") => token_endpoint(&request.body),
         ("GET", "/recco/audio-features") => recco_features(&state, query),
-        ("GET", path) if path.starts_with("/artists/") => fetch_artist(&mut state, path, request),
+        ("GET", "/artists") => fetch_artists(&mut state, query, request),
         ("GET", path) if path.starts_with("/playlists/") && path.ends_with("/items") => {
             fetch_playlist_items(&mut state, path, query)
         }
@@ -407,7 +407,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-fn fetch_artist(state: &mut MockState, path: &str, request: &HttpRequest) -> MockReply {
+fn fetch_artists(state: &mut MockState, query: &str, request: &HttpRequest) -> MockReply {
     state.artist_gets_seen += 1;
     if let Some((allowed_stale, stale, fresh)) = &state.artist_token_rollover {
         let presented = request
@@ -430,15 +430,31 @@ fn fetch_artist(state: &mut MockState, path: &str, request: &HttpRequest) -> Moc
         }
     }
 
-    let artist_id = path.trim_start_matches("/artists/");
-    match state.artist_genres.get(artist_id) {
-        Some(genres) => MockReply::Response(MockResponse::ok(&json!({
-            "id": artist_id,
-            "name": format!("Name of {artist_id}"),
-            "genres": genres
-        }))),
-        None => not_found("artist not found"),
+    let ids: Vec<&str> = query_value_string(query, "ids")
+        .unwrap_or_default()
+        .split(',')
+        .filter(|id| !id.is_empty())
+        .collect();
+    if ids.is_empty() || ids.len() > 50 {
+        return MockReply::Response(MockResponse::json(
+            400,
+            "Bad Request",
+            &json!({"error": {"status": 400, "message": "ids: 1 to 50 required"}}),
+        ));
     }
+    // Like Spotify: one entry per requested ID, `null` for an ID the catalog does not know.
+    let artists: Vec<Value> = ids
+        .into_iter()
+        .map(|artist_id| match state.artist_genres.get(artist_id) {
+            Some(genres) => json!({
+                "id": artist_id,
+                "name": format!("Name of {artist_id}"),
+                "genres": genres
+            }),
+            None => Value::Null,
+        })
+        .collect();
+    MockReply::Response(MockResponse::ok(&json!({ "artists": artists })))
 }
 
 fn create_playlist(state: &mut MockState, request: &HttpRequest) -> MockReply {
@@ -933,7 +949,8 @@ where
 }
 
 /// The binary pointed at the mock: Spotify API under `/v1`, accounts under `/v1/accounts`,
-/// `ReccoBeats` under `/v1/recco`, and a per-test auth file (never the real one).
+/// `ReccoBeats` under `/v1/recco`, and a per-test auth file (never the real one). The request
+/// budgets are far above what these tests send; `tests/rate_limit.rs` covers pacing.
 fn cli_command(db: &Path, base_url: &str, auth_file: &Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_spoticli"));
     cmd.arg("--db")
@@ -942,6 +959,8 @@ fn cli_command(db: &Path, base_url: &str, auth_file: &Path) -> Command {
         .env("SPOTIFY_API_BASE_URL", base_url)
         .env("SPOTIFY_ACCOUNTS_BASE_URL", format!("{base_url}/accounts"))
         .env("RECCOBEATS_BASE_URL", format!("{base_url}/recco"))
+        .env("SPOTICLI_SPOTIFY_BUDGET", "100000")
+        .env("SPOTICLI_RECCOBEATS_BUDGET", "100000")
         .env("SPOTICLI_AUTH_FILE", auth_file)
         .env_remove("SPOTIFY_ACCESS_TOKEN")
         .env_remove("SPOTIFY_USER_ID")
@@ -1375,7 +1394,10 @@ async fn enrich_fills_features_and_genres_once_and_cluster_splits_on_them() {
         data["features_found"], 12,
         "ReccoBeats does not know mix_ghost"
     );
-    assert_eq!(data["artists_fetched"], 3, "the 404 artist is recorded too");
+    assert_eq!(
+        data["artists_fetched"], 3,
+        "the artist Spotify does not know is recorded too"
+    );
     assert_eq!(data["tracks_with_audio_features"], 12);
     assert_eq!(data["tracks_with_tags"], 12, "ghost_artist has no genres");
     assert_eq!(data["remaining_feature_lookups"], 0);
@@ -1385,11 +1407,11 @@ async fn enrich_fills_features_and_genres_once_and_cluster_splits_on_them() {
         let st = server.state.lock().expect("lock state");
         (
             st.count_requests("GET", "/v1/recco/"),
-            st.count_requests("GET", "/v1/artists/"),
+            st.count_requests("GET", "/v1/artists?ids="),
         )
     };
     assert_eq!(recco_calls, 1, "13 IDs fit one ReccoBeats batch");
-    assert_eq!(artist_calls, 3);
+    assert_eq!(artist_calls, 1, "3 artists fit one `GET /artists` batch");
 
     let rerun = run_cli(&db, &server.base_url, ["enrich"]);
     assert_success(&rerun);
@@ -1404,7 +1426,7 @@ async fn enrich_fills_features_and_genres_once_and_cluster_splits_on_them() {
             "a rerun must not call ReccoBeats again"
         );
         assert_eq!(
-            st.count_requests("GET", "/v1/artists/"),
+            st.count_requests("GET", "/v1/artists?ids="),
             artist_calls,
             "a rerun must not refetch artists"
         );
@@ -2466,11 +2488,14 @@ async fn live_sync_prunes_unliked_tracks_and_rm_refreshes_mirror_for_orphan_guar
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn live_enrich_refreshes_expired_token_mid_run_on_401() {
-    let entries = vec![
-        track_entry_by("ref_t1", 1, "artist_a"),
-        track_entry_by("ref_t2", 2, "artist_b"),
-        track_entry_by("ref_t3", 3, "artist_c"),
-    ];
+    // 23 artists: the first `GET /artists` request carries the 20-artist genre probe, the
+    // second one the last 3.
+    let artist_ids: Vec<String> = (1..=23).map(|i| format!("artist_{i:02}")).collect();
+    let entries: Vec<Value> = artist_ids
+        .iter()
+        .enumerate()
+        .map(|(i, artist)| track_entry_by(&format!("ref_t{:02}", i + 1), i + 1, artist))
+        .collect();
     let mut state = MockState::with_playlists(vec![MockPlaylist::fixed(
         "refresh_live_001",
         "Refresh Live",
@@ -2480,15 +2505,11 @@ async fn live_enrich_refreshes_expired_token_mid_run_on_401() {
         entries,
         false,
     )]);
-    state
-        .artist_genres
-        .insert("artist_a".to_owned(), vec!["jazz".to_owned()]);
-    state
-        .artist_genres
-        .insert("artist_b".to_owned(), vec!["dub".to_owned()]);
-    state
-        .artist_genres
-        .insert("artist_c".to_owned(), vec!["house".to_owned()]);
+    for artist in &artist_ids {
+        state
+            .artist_genres
+            .insert(artist.clone(), vec!["jazz".to_owned()]);
+    }
 
     let server = spawn_mock_server(state).await;
     let db = unique_test_db("enrich_midrun_401");
@@ -2512,7 +2533,7 @@ async fn live_enrich_refreshes_expired_token_mid_run_on_401() {
     });
     std::fs::write(&auth_file, stored_auth.to_string()).expect("write initial auth.json");
 
-    // 1st GET /artists/* succeeds with AT_stale_old; 2nd returns 401 for AT_stale_old and 200 for AT_fresh_55.
+    // 1st GET /artists succeeds with AT_stale_old; 2nd returns 401 for AT_stale_old and 200 for AT_fresh_55.
     server
         .state
         .lock()
@@ -2527,9 +2548,9 @@ async fn live_enrich_refreshes_expired_token_mid_run_on_401() {
     );
     assert_success(&enrich);
     let enrich_data = parse_stdout(&enrich)["data"].clone();
-    assert_eq!(enrich_data["artists_fetched"], 3);
+    assert_eq!(enrich_data["artists_fetched"], 23);
     assert_eq!(enrich_data["remaining_artist_lookups"], 0);
-    assert_eq!(enrich_data["tracks_with_tags"], 3);
+    assert_eq!(enrich_data["tracks_with_tags"], 23);
 
     let rotated = read_auth(&auth_file);
     assert_eq!(rotated["access_token"], "AT_fresh_55");
@@ -2540,10 +2561,10 @@ async fn live_enrich_refreshes_expired_token_mid_run_on_401() {
         .requests
         .iter()
         .enumerate()
-        .filter(|(_, r)| r.method == "GET" && r.target.starts_with("/v1/artists/"))
+        .filter(|(_, r)| r.method == "GET" && r.target.starts_with("/v1/artists?ids="))
         .collect();
-    // 3 artists + 1 retry after mid-run 401 = 4 GET /v1/artists/* requests.
-    assert_eq!(artist_reqs.len(), 4, "{artist_reqs:?}");
+    // 2 batches + 1 retry after the mid-run 401 = 3 GET /v1/artists requests.
+    assert_eq!(artist_reqs.len(), 3, "{artist_reqs:?}");
     assert_eq!(
         artist_reqs[0].1.authorization.as_deref(),
         Some("Bearer AT_stale_old")
@@ -2554,10 +2575,6 @@ async fn live_enrich_refreshes_expired_token_mid_run_on_401() {
     );
     assert_eq!(
         artist_reqs[2].1.authorization.as_deref(),
-        Some("Bearer AT_fresh_55")
-    );
-    assert_eq!(
-        artist_reqs[3].1.authorization.as_deref(),
         Some("Bearer AT_fresh_55")
     );
     let token_refresh_pos = guard
@@ -2572,6 +2589,6 @@ async fn live_enrich_refreshes_expired_token_mid_run_on_401() {
         .expect("mid-run token refresh request");
     assert!(
         artist_reqs[1].0 < token_refresh_pos && token_refresh_pos < artist_reqs[2].0,
-        "token refresh must happen strictly mid-run after the 401 on the 2nd artist and before its retry"
+        "token refresh must happen strictly mid-run after the 401 on the 2nd artist batch and before its retry"
     );
 }

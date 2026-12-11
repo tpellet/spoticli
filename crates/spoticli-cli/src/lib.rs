@@ -7,11 +7,14 @@ use std::time::Instant;
 
 use clap::{CommandFactory, Parser, Subcommand};
 use directories::ProjectDirs;
+use spoticli_api::limits::{self, pages};
 use spoticli_api::{
-    CATALOG_SEARCH_DEV_LIMIT, DEFAULT_SCOPES, LIBRARY_URIS_BATCH_LIMIT, PLAYLIST_ITEMS_READ_LIMIT,
-    PLAYLIST_ITEMS_WRITE_LIMIT, RECCOBEATS_BASE_URL, RECCOBEATS_BATCH_LIMIT, ReccoBeatsClient,
-    RemoteItem, RemotePlaylistItemsOutcome, RetryPolicy, SpotifyClient,
-    parse_streaming_history_json,
+    ARTISTS_BATCH_LIMIT, DEFAULT_SCOPES, GENRE_PROBE_BATCH, LIBRARY_URIS_BATCH_LIMIT,
+    PLAYLIST_ITEMS_READ_LIMIT, PLAYLIST_ITEMS_WRITE_LIMIT, PLAYLIST_MAX_ITEMS,
+    PLAYLISTS_PAGE_LIMIT, QuotaBucket, QuotaGate, RECCOBEATS_BASE_URL, RECCOBEATS_BATCH_LIMIT,
+    RateBlock, RateBlockHook, RateBlockKind, ReccoBeatsClient, RemoteItem,
+    RemotePlaylistItemsOutcome, RemotePlaylistMeta, RequestBudget, RetryPolicy,
+    SAVED_TRACKS_PAGE_LIMIT, SpotifyClient, parse_streaming_history_json,
 };
 use spoticli_core::{
     CandidateMatch, Coverage, EnvelopeMeta, ErrorCode, NextStep, OccurrenceRow, OutputFormat,
@@ -114,6 +117,20 @@ const ALL_ERROR_CODES: &[ErrorCode] = &[
 const PLAN_COMPACT_THRESHOLD: usize = 200;
 const PLAN_COMPACT_PREVIEW: usize = 20;
 
+const SPOTIFY: &str = "Spotify";
+const RECCOBEATS: &str = "ReccoBeats";
+const SPOTIFY_BUDGET_ENV: &str = "SPOTICLI_SPOTIFY_BUDGET";
+const RECCOBEATS_BUDGET_ENV: &str = "SPOTICLI_RECCOBEATS_BUDGET";
+/// Overrides the rolling-24 h caps, such as `catalog=300,read=800,write=300,total=1100`
+/// (any subset).
+const DAILY_CAPS_ENV: &str = "SPOTICLI_SPOTIFY_DAILY_CAPS";
+/// Upstream name inside the quota ledger keys (`quota.spotify.<bucket>.<hour>`).
+const QUOTA_UPSTREAM: &str = "spotify";
+/// The ledger counts per clock hour, so a counter leaves the 24 h window as one block.
+const QUOTA_HOUR_SECS: u64 = 3_600;
+/// `mirror_meta` key set when a full probe batch of artists came back without genres.
+const GENRES_UNAVAILABLE_KEY: &str = "genres_unavailable";
+
 #[derive(Debug, Parser)]
 #[command(
     name = "spoticli",
@@ -174,6 +191,13 @@ pub enum Command {
         /// Skip Spotify artist genres
         #[arg(long)]
         skip_genres: bool,
+        /// Probe artist genres again after an earlier run recorded `genres_unavailable`
+        #[arg(long)]
+        recheck_genres: bool,
+        /// Most Spotify artist lookups per rolling 24 h (one quota unit each); the daily
+        /// catalog cap applies when it is lower
+        #[arg(long, default_value_t = limits::SPOTIFY_DAILY_CAP_CATALOG)]
+        artist_budget: u64,
     },
     /// List mirrored playlists (supports virtual folder tree, filter expressions, and pagination)
     Ls {
@@ -695,6 +719,7 @@ fn examples_for_command(cmd: &str) -> Vec<String> {
         "enrich" => vec![
             "spoticli enrich".to_owned(),
             "spoticli enrich --skip-genres".to_owned(),
+            "spoticli enrich --recheck-genres --artist-budget 100".to_owned(),
         ],
         "ls" => vec![
             "spoticli ls".to_owned(),
@@ -1028,9 +1053,12 @@ fn default_db_path() -> PathBuf {
     }
 }
 
+fn db_path(cli: &Cli) -> PathBuf {
+    cli.db.clone().unwrap_or_else(default_db_path)
+}
+
 fn open_store(cli: &Cli) -> Result<Store> {
-    let path = cli.db.clone().unwrap_or_else(default_db_path);
-    Store::open(&path)
+    Store::open(&db_path(cli))
 }
 
 fn data_dir() -> PathBuf {
@@ -1079,9 +1107,692 @@ fn auth_state(cli: &Cli) -> Result<serde_json::Value> {
     })
 }
 
-/// Authenticated client for long, resumable commands (waits out ordinary 429s).
-fn live_session(cli: &Cli) -> Result<auth::LiveSession> {
-    auth::live_session(&auth_path(cli), RetryPolicy::PATIENT)
+/// A recorded upstream block: `mirror_meta` key `rate_block.<upstream>`. It lives in the mirror
+/// because every command that calls an upstream already opens it, `SQLite` makes the write
+/// atomic across processes, and a run against another `--db` (tests) never reads or writes the
+/// real one.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct StoredRateBlock {
+    until_unix: u64,
+    until: String,
+    recorded_at: String,
+    kind: String,
+    retry_after_s: u64,
+    context: String,
+    requests_sent: u64,
+}
+
+fn rate_block_key(upstream: &str) -> String {
+    format!("rate_block.{}", upstream.to_ascii_lowercase())
+}
+
+/// The recorded block on `upstream` that is still running, if any.
+fn active_rate_block(store: &Store, upstream: &str) -> Result<Option<StoredRateBlock>> {
+    let key = rate_block_key(upstream);
+    let Some(raw) = store.get_meta(&key)? else {
+        return Ok(None);
+    };
+    let block: StoredRateBlock = serde_json::from_str(&raw).map_err(|err| {
+        SpotiError::new(
+            ErrorCode::EInternal,
+            format!("mirror_meta `{key}` is unreadable: {err}"),
+        )
+    })?;
+    Ok((block.until_unix > auth::now_secs()).then_some(block))
+}
+
+/// Fails fast while a recorded block on `upstream` is running, so no request is sent.
+fn ensure_not_blocked(store: &Store, upstream: &str) -> Result<()> {
+    let Some(block) = active_rate_block(store, upstream)? else {
+        return Ok(());
+    };
+    let code = if block.kind == RateBlockKind::QuotaExceeded.as_str() {
+        ErrorCode::EQuota
+    } else {
+        ErrorCode::ERateLimited
+    };
+    Err(SpotiError::new(
+        code,
+        format!(
+            "{upstream} blocked until {} ({} during `{}`, recorded {}); no request was sent",
+            block.until, block.kind, block.context, block.recorded_at
+        ),
+    )
+    .with_retry_after(block.until_unix.saturating_sub(auth::now_secs()))
+    .with_fix("spoticli doctor"))
+}
+
+fn record_rate_block(store: &Store, block: &RateBlock) -> Result<()> {
+    let now = auth::now_secs();
+    let until_unix = now.saturating_add(block.retry_after_secs);
+    let already_covered =
+        active_rate_block(store, block.upstream)?.is_some_and(|prev| prev.until_unix >= until_unix);
+    if already_covered {
+        return Ok(());
+    }
+    let record = StoredRateBlock {
+        until_unix,
+        until: utc_iso(until_unix),
+        recorded_at: utc_iso(now),
+        kind: block.kind.as_str().to_owned(),
+        retry_after_s: block.retry_after_secs,
+        context: block.context.clone(),
+        requests_sent: block.requests_sent,
+    };
+    let raw = serde_json::to_string(&record).map_err(|err| {
+        SpotiError::new(
+            ErrorCode::EInternal,
+            format!("rate block serialize failed: {err}"),
+        )
+    })?;
+    store.set_meta(&rate_block_key(block.upstream), &raw)?;
+    if block.kind != RateBlockKind::Pause {
+        eprintln!(
+            "spoticli: {} blocked until {} ({}); recorded in the mirror, so commands that call {} fail fast until then",
+            block.upstream, record.until, record.kind, block.upstream
+        );
+    }
+    Ok(())
+}
+
+/// Hook that records every 429 pause or stop in the mirror the moment it arrives, through its
+/// own connection, so the record survives whatever the run does next.
+fn rate_block_recorder(db_path: PathBuf) -> RateBlockHook {
+    std::sync::Arc::new(move |block: &RateBlock| {
+        let outcome = Store::open(&db_path).and_then(|store| record_rate_block(&store, block));
+        if let Err(err) = outcome {
+            eprintln!(
+                "spoticli: could not record the {} block in the mirror: {}",
+                block.upstream, err.message
+            );
+        }
+    })
+}
+
+/// The built-in budget, or `<env_key>=<requests per rolling 30 s>` (a Business tier app, a
+/// test against a mock server).
+fn request_budget(env_key: &str, default: RequestBudget) -> Result<RequestBudget> {
+    let Ok(raw) = std::env::var(env_key) else {
+        return Ok(default);
+    };
+    raw.trim()
+        .parse::<u32>()
+        .ok()
+        .filter(|n| *n > 0)
+        .map(|n| default.with_max_requests(n))
+        .ok_or_else(|| {
+            SpotiError::new(
+                ErrorCode::EBadArg,
+                format!("{env_key} must be a positive number of requests per 30 s, got `{raw}`"),
+            )
+        })
+}
+
+fn budget_text(budget: RequestBudget) -> String {
+    format!(
+        "{} requests per {} s",
+        budget.max_requests,
+        budget.window.as_secs()
+    )
+}
+
+/// How long `requests` take at the paced rate of `budget`, in seconds.
+fn paced_secs(requests: u64, budget: RequestBudget) -> u64 {
+    let millis = budget.interval().as_millis() * u128::from(requests);
+    u64::try_from(millis.div_ceil(1000)).unwrap_or(u64::MAX)
+}
+
+fn duration_text(secs: u64) -> String {
+    match secs {
+        0..90 => format!("about {secs} s"),
+        90..5_400 => format!("about {} min", secs.div_ceil(60)),
+        _ => format!("about {} h", secs.div_ceil(3_600)),
+    }
+}
+
+/// spoticli's own rolling-24 h caps on Spotify quota units. Spotify publishes neither its
+/// quota buckets nor their limits, so every number is a chosen margin: see
+/// [`spoticli_api::limits`] for the evidence behind each one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DailyCaps {
+    catalog: u64,
+    read: u64,
+    write: u64,
+    total: u64,
+}
+
+/// The lines of the quota ledger: one per bucket, then `None` for the total of all buckets.
+const QUOTA_LINES: [Option<QuotaBucket>; 4] = [
+    Some(QuotaBucket::Catalog),
+    Some(QuotaBucket::Read),
+    Some(QuotaBucket::Write),
+    None,
+];
+
+fn quota_line_name(line: Option<QuotaBucket>) -> &'static str {
+    line.map_or("total", QuotaBucket::as_str)
+}
+
+impl DailyCaps {
+    const BUILT_IN: Self = Self {
+        catalog: limits::SPOTIFY_DAILY_CAP_CATALOG,
+        read: limits::SPOTIFY_DAILY_CAP_READ,
+        write: limits::SPOTIFY_DAILY_CAP_WRITE,
+        total: limits::SPOTIFY_DAILY_CAP_TOTAL,
+    };
+
+    /// The built-in caps with every `name=units` pair of [`DAILY_CAPS_ENV`] applied.
+    fn from_env() -> Result<Self> {
+        let mut caps = Self::BUILT_IN;
+        let Ok(raw) = std::env::var(DAILY_CAPS_ENV) else {
+            return Ok(caps);
+        };
+        for pair in raw.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+            let parsed = pair
+                .split_once('=')
+                .and_then(|(name, units)| Some((name.trim(), units.trim().parse::<u64>().ok()?)));
+            let (slot, units) = match parsed {
+                Some(("catalog", units)) => (&mut caps.catalog, units),
+                Some(("read", units)) => (&mut caps.read, units),
+                Some(("write", units)) => (&mut caps.write, units),
+                Some(("total", units)) => (&mut caps.total, units),
+                _ => {
+                    return Err(SpotiError::new(
+                        ErrorCode::EBadArg,
+                        format!(
+                            "{DAILY_CAPS_ENV} takes `catalog|read|write|total=<units per 24 h>` pairs separated by commas, got `{pair}`"
+                        ),
+                    ));
+                }
+            };
+            *slot = units;
+        }
+        Ok(caps)
+    }
+
+    fn of(self, line: Option<QuotaBucket>) -> u64 {
+        match line {
+            Some(QuotaBucket::Catalog) => self.catalog,
+            Some(QuotaBucket::Read) => self.read,
+            Some(QuotaBucket::Write) => self.write,
+            None => self.total,
+        }
+    }
+}
+
+/// What the quota ledger (`mirror_meta` keys `quota.spotify.<bucket>.<hour>`) counted in the
+/// rolling 24 h before `now`. A counter covers one clock hour and stays until that whole hour
+/// is 24 h old, so the ledger never undercounts.
+struct QuotaUsage {
+    now: u64,
+    counters: Vec<(String, u64, u64)>,
+}
+
+impl QuotaUsage {
+    fn load(store: &Store, now: u64) -> Result<Self> {
+        let oldest_hour =
+            now.saturating_sub(limits::DAILY_WINDOW_SECS) / QUOTA_HOUR_SECS * QUOTA_HOUR_SECS;
+        Ok(Self {
+            now,
+            counters: store.quota_units_since(QUOTA_UPSTREAM, oldest_hour)?,
+        })
+    }
+
+    /// `(hour, units)` counters of one ledger line.
+    fn counters(&self, line: Option<QuotaBucket>) -> impl Iterator<Item = (u64, u64)> + '_ {
+        self.counters
+            .iter()
+            .filter(move |(bucket, _, _)| line.is_none_or(|b| b.as_str() == bucket))
+            .map(|(_, hour, units)| (*hour, *units))
+    }
+
+    fn used(&self, line: Option<QuotaBucket>) -> u64 {
+        self.counters(line).map(|(_, units)| units).sum()
+    }
+
+    /// Seconds until `units` more fit under `cap` on `line`: 0 when they fit now. `units`
+    /// above `cap` never fit; the answer is then one full window.
+    fn wait_secs(&self, line: Option<QuotaBucket>, cap: u64, units: u64) -> u64 {
+        let mut over = (self.used(line) + units).saturating_sub(cap);
+        if over == 0 {
+            return 0;
+        }
+        let mut hours: Vec<(u64, u64)> = self.counters(line).collect();
+        hours.sort_unstable();
+        for (hour, freed) in hours {
+            over = over.saturating_sub(freed);
+            if over == 0 {
+                let leaves_at = hour + QUOTA_HOUR_SECS + limits::DAILY_WINDOW_SECS;
+                return leaves_at.saturating_sub(self.now).max(1);
+            }
+        }
+        limits::DAILY_WINDOW_SECS
+    }
+}
+
+/// The gate every Spotify request passes before it is sent: it refuses a request that would
+/// cross a rolling-24 h cap and counts every request it lets through. It has its own
+/// connection, so the count survives whatever the run does next.
+fn quota_gate(db_path: &Path, caps: DailyCaps) -> Result<QuotaGate> {
+    let store = std::sync::Mutex::new(Store::open(db_path)?);
+    Ok(std::sync::Arc::new(
+        move |bucket: QuotaBucket, units: u64| {
+            let store = store
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let usage = QuotaUsage::load(&store, auth::now_secs())?;
+            let wait = [Some(bucket), None]
+                .into_iter()
+                .map(|line| usage.wait_secs(line, caps.of(line), units))
+                .max()
+                .unwrap_or(0);
+            if wait > 0 {
+                return Err(SpotiError::new(
+                ErrorCode::EQuota,
+                format!(
+                    "spoticli daily cap reached, request not sent: {} bucket {}/{} units and total {}/{} in the last 24 h (the caps are spoticli's own margins, not Spotify numbers)",
+                    bucket.as_str(),
+                    usage.used(Some(bucket)),
+                    caps.of(Some(bucket)),
+                    usage.used(None),
+                    caps.total
+                ),
+            )
+            .with_retry_after(wait)
+            .with_fix("spoticli doctor"));
+            }
+            store.add_quota_units(
+                QUOTA_UPSTREAM,
+                bucket.as_str(),
+                usage.now / QUOTA_HOUR_SECS * QUOTA_HOUR_SECS,
+                units,
+            )
+        },
+    ))
+}
+
+/// Requests a run needs, by quota bucket. A read or write request costs one quota unit; a
+/// catalog request costs one unit per ID it names.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct RequestNeed {
+    read: u64,
+    write: u64,
+    catalog_requests: u64,
+    catalog_units: u64,
+}
+
+impl RequestNeed {
+    fn units(self, line: Option<QuotaBucket>) -> u64 {
+        match line {
+            Some(QuotaBucket::Catalog) => self.catalog_units,
+            Some(QuotaBucket::Read) => self.read,
+            Some(QuotaBucket::Write) => self.write,
+            None => self.catalog_units + self.read + self.write,
+        }
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+struct QuotaLine {
+    needed: u64,
+    used_24h: u64,
+    cap: u64,
+    left: u64,
+}
+
+/// What a run costs, computed from the mirror before its first request and compared with the
+/// window budget and with what is left of each rolling-24 h cap.
+#[derive(Debug, Clone, serde::Serialize)]
+struct RequestEstimate {
+    spotify_requests: u64,
+    /// Time the requests take at the window budget.
+    duration_s: u64,
+    window_budget: String,
+    /// Quota units per ledger line (`catalog`, `read`, `write`, `total`).
+    quota_24h: BTreeMap<&'static str, QuotaLine>,
+    fits_now: bool,
+    /// Seconds until the whole run fits. Absent when it fits now, and when it needs more
+    /// than one 24 h window however long it waits.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fits_in_s: Option<u64>,
+    /// 24 h windows the run needs under the caps.
+    days_needed: u64,
+}
+
+impl RequestEstimate {
+    fn new(usage: &QuotaUsage, caps: DailyCaps, budget: RequestBudget, need: RequestNeed) -> Self {
+        let mut quota_24h = BTreeMap::new();
+        let mut wait = 0u64;
+        let mut days = 0u64;
+        for line in QUOTA_LINES {
+            let (needed, cap, used) = (need.units(line), caps.of(line), usage.used(line));
+            if needed > 0 {
+                wait = wait.max(usage.wait_secs(line, cap, needed));
+                days = days.max(needed.div_ceil(cap.max(1)));
+            }
+            quota_24h.insert(
+                quota_line_name(line),
+                QuotaLine {
+                    needed,
+                    used_24h: used,
+                    cap,
+                    left: cap.saturating_sub(used),
+                },
+            );
+        }
+        let spotify_requests = need.read + need.write + need.catalog_requests;
+        Self {
+            spotify_requests,
+            duration_s: paced_secs(spotify_requests, budget),
+            window_budget: budget_text(budget),
+            quota_24h,
+            fits_now: wait == 0,
+            fits_in_s: (wait > 0 && days <= 1).then_some(wait),
+            days_needed: days,
+        }
+    }
+
+    fn for_run(store: &Store, budget: RequestBudget, need: RequestNeed) -> Result<Self> {
+        let usage = QuotaUsage::load(store, auth::now_secs())?;
+        Ok(Self::new(&usage, DailyCaps::from_env()?, budget, need))
+    }
+
+    /// The estimate as one line for people.
+    fn summary(&self) -> String {
+        let quota = self
+            .quota_24h
+            .iter()
+            .filter(|(_, line)| line.needed > 0)
+            .map(|(name, line)| format!("{name} {} of {} left", line.needed, line.left))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let quota = if quota.is_empty() {
+            "none".to_owned()
+        } else {
+            quota
+        };
+        let verdict = match (self.fits_now, self.fits_in_s) {
+            (true, _) => "fits now".to_owned(),
+            (false, Some(wait)) => format!("fits in {}", duration_text(wait)),
+            (false, None) => format!(
+                "needs {} days: the run stops at the daily cap and resumes the next day",
+                self.days_needed
+            ),
+        };
+        format!(
+            "{} Spotify requests, {} at {}; 24 h quota units needed: {quota}; {verdict}",
+            self.spotify_requests,
+            duration_text(self.duration_s),
+            self.window_budget,
+        )
+    }
+
+    /// Refuses a run that does not fit now but fits after a wait. A run that needs more than
+    /// one 24 h window starts anyway: the gate stops it at the cap, where it can resume.
+    fn refuse_if_waiting_helps(&self, what: &str) -> Result<()> {
+        let Some(wait) = self.fits_in_s else {
+            return Ok(());
+        };
+        Err(SpotiError::new(
+            ErrorCode::EQuota,
+            format!(
+                "{what} not started and no request sent, the run would cross a daily cap: {}",
+                self.summary()
+            ),
+        )
+        .with_retry_after(wait)
+        .with_fix("spoticli doctor"))
+    }
+}
+
+/// Use and caps of the quota ledger for `doctor`. Reads the mirror only.
+fn daily_quota_state(store: &Store) -> Result<serde_json::Value> {
+    let usage = QuotaUsage::load(store, auth::now_secs())?;
+    let caps = DailyCaps::from_env()?;
+    let lines: serde_json::Map<String, serde_json::Value> = QUOTA_LINES
+        .into_iter()
+        .map(|line| {
+            let (used, cap) = (usage.used(line), caps.of(line));
+            (
+                quota_line_name(line).to_owned(),
+                serde_json::json!({
+                    "used_24h": used,
+                    "cap": cap,
+                    "left": cap.saturating_sub(used),
+                }),
+            )
+        })
+        .collect();
+    Ok(serde_json::Value::Object(lines))
+}
+
+/// Requests `plan` needs: every step that `is_done` does not skip, the readbacks that verify
+/// it, and the mirror refresh after the run. Playlist lengths come from the mirror, so the
+/// numbers are exact when the mirror is current. Also returns the playlists the plan would
+/// grow past [`PLAYLIST_MAX_ITEMS`].
+fn plan_request_need(
+    plan: &CompiledPlan,
+    playlists: &[PlaylistRecord],
+    is_done: impl Fn(usize) -> bool,
+) -> (RequestNeed, Vec<(String, usize)>) {
+    let item_pages = |items: usize| pages(items, PLAYLIST_ITEMS_READ_LIMIT) as u64;
+    let write_batches = |items: usize, per_request: usize| items.div_ceil(per_request) as u64;
+    let listing_pages = pages(playlists.len(), PLAYLISTS_PAGE_LIMIT) as u64;
+    let mut lens: BTreeMap<&str, usize> = playlists
+        .iter()
+        .map(|p| (p.id.as_str(), p.item_count.unwrap_or(0)))
+        .collect();
+    let mut need = RequestNeed::default();
+    let mut mutated: Vec<&str> = Vec::new();
+    // Consecutive follow or unfollow steps share one `/me/library` request per 40 URIs.
+    let mut library_run: Option<(bool, usize)> = None;
+
+    for (idx, step) in plan.steps.iter().enumerate() {
+        if is_done(idx) {
+            continue;
+        }
+        let library_kind = match step {
+            PlanStep::UnfollowPlaylist { .. } => Some(true),
+            PlanStep::FollowPlaylist { .. } => Some(false),
+            _ => None,
+        };
+        match (library_run, library_kind) {
+            (Some((kind, count)), Some(next)) if kind == next => {
+                library_run = Some((kind, count + 1));
+            }
+            (open, next) => {
+                if let Some((_, count)) = open {
+                    need.write += write_batches(count, LIBRARY_URIS_BATCH_LIMIT);
+                }
+                library_run = next.map(|kind| (kind, 1));
+            }
+        }
+
+        let (playlist, read, write, new_len) = match step {
+            PlanStep::CreatePrivatePlaylist { temp_ref, .. } => {
+                // Find an earlier attempt in the listing, create, then clear the marker.
+                (temp_ref.as_str(), listing_pages, 2, 0)
+            }
+            PlanStep::AddItemsAndVerify { target, uris, .. } => {
+                let before = lens.get(target.as_str()).copied().unwrap_or(0);
+                let after = before + uris.len();
+                (
+                    target.as_str(),
+                    item_pages(before) + item_pages(after),
+                    write_batches(uris.len(), PLAYLIST_ITEMS_WRITE_LIMIT),
+                    after,
+                )
+            }
+            PlanStep::AppendItemsToPlaylist {
+                playlist_id,
+                base_len,
+                uris,
+                ..
+            } => {
+                let after = base_len + uris.len();
+                (
+                    playlist_id.as_str(),
+                    item_pages(*base_len) + item_pages(after),
+                    write_batches(uris.len(), PLAYLIST_ITEMS_WRITE_LIMIT),
+                    after,
+                )
+            }
+            PlanStep::DeleteUriFromPlaylist {
+                playlist_id,
+                expected_snapshot,
+                uris,
+            } => {
+                let before = lens.get(playlist_id.as_str()).copied().unwrap_or(0);
+                (
+                    playlist_id.as_str(),
+                    u64::from(expected_snapshot.is_some()) * item_pages(before),
+                    write_batches(uris.len(), PLAYLIST_ITEMS_WRITE_LIMIT),
+                    before.saturating_sub(uris.len()),
+                )
+            }
+            PlanStep::ReinsertSurvivedDuplicates { playlist_id, items } => {
+                let before = lens.get(playlist_id.as_str()).copied().unwrap_or(0);
+                (
+                    playlist_id.as_str(),
+                    item_pages(before),
+                    items.len() as u64,
+                    before + items.len(),
+                )
+            }
+            PlanStep::LisRangeReorder {
+                playlist_id,
+                expected_snapshot,
+                moves,
+            } => {
+                let len = lens.get(playlist_id.as_str()).copied().unwrap_or(0);
+                (
+                    playlist_id.as_str(),
+                    u64::from(expected_snapshot.is_some()) * item_pages(len),
+                    moves.len() as u64,
+                    len,
+                )
+            }
+            PlanStep::UpdatePlaylistDetails { .. } => {
+                need.write += 1;
+                continue;
+            }
+            PlanStep::SaveToLiked { uris, .. } => {
+                need.write += write_batches(uris.len(), LIBRARY_URIS_BATCH_LIMIT);
+                continue;
+            }
+            PlanStep::UnfollowPlaylist { .. } | PlanStep::FollowPlaylist { .. } => continue,
+        };
+        need.read += read;
+        need.write += write;
+        lens.insert(playlist, new_len);
+        if !mutated.contains(&playlist) {
+            mutated.push(playlist);
+        }
+    }
+    if let Some((_, count)) = library_run {
+        need.write += write_batches(count, LIBRARY_URIS_BATCH_LIMIT);
+    }
+
+    // The mirror refresh after the run reads every playlist the plan changed once.
+    let mut oversize = Vec::new();
+    for playlist in mutated {
+        let len = lens.get(playlist).copied().unwrap_or(0);
+        need.read += item_pages(len);
+        if len > PLAYLIST_MAX_ITEMS {
+            oversize.push((playlist.to_owned(), len));
+        }
+    }
+    (need, oversize)
+}
+
+/// The estimate of a plan as output fields, plus a warning for every playlist it would grow
+/// past the largest size Spotify is known to accept.
+fn plan_estimate(
+    store: &Store,
+    plan: &CompiledPlan,
+    is_done: impl Fn(usize) -> bool,
+    warnings: &mut Vec<String>,
+) -> Result<RequestEstimate> {
+    let (need, oversize) = plan_request_need(plan, &store.list_playlists()?, is_done);
+    for (playlist, len) in oversize {
+        warnings.push(format!(
+            "W_PLAYLIST_SIZE: the plan grows playlist `{playlist}` to {len} items; Spotify is reported to reject playlists above {PLAYLIST_MAX_ITEMS} (observed, not documented)"
+        ));
+    }
+    RequestEstimate::for_run(
+        store,
+        request_budget(SPOTIFY_BUDGET_ENV, RequestBudget::SPOTIFY)?,
+        need,
+    )
+}
+
+/// A finished or stopped run as output data: the run record plus what it was estimated to
+/// cost and what it sent.
+fn run_data(
+    run: &RunRecord,
+    estimate: &RequestEstimate,
+    spotify_requests: u64,
+) -> Result<serde_json::Value> {
+    let fail = |err| SpotiError::new(ErrorCode::EInternal, format!("encode run: {err}"));
+    let mut data = serde_json::to_value(run).map_err(fail)?;
+    if let Some(fields) = data.as_object_mut() {
+        fields.insert(
+            "request_estimate".to_owned(),
+            serde_json::to_value(estimate).map_err(fail)?,
+        );
+        fields.insert(
+            "spotify_requests".to_owned(),
+            serde_json::json!(spotify_requests),
+        );
+    }
+    Ok(data)
+}
+
+/// Block state and budget of one upstream for `doctor`. Reads the mirror only.
+fn rate_limit_state(
+    store: &Store,
+    upstream: &str,
+    budget: RequestBudget,
+) -> Result<serde_json::Value> {
+    Ok(match active_rate_block(store, upstream)? {
+        Some(block) => serde_json::json!({
+            "blocked": true,
+            "until": block.until,
+            "retry_after_s": block.until_unix.saturating_sub(auth::now_secs()),
+            "kind": block.kind,
+            "context": block.context,
+            "recorded_at": block.recorded_at,
+            "requests_sent_before_block": block.requests_sent,
+            "budget": budget_text(budget),
+        }),
+        None => serde_json::json!({
+            "blocked": false,
+            "budget": budget_text(budget),
+        }),
+    })
+}
+
+/// Authenticated client for commands that call Spotify: paced inside the Spotify budget, waits
+/// out one ordinary 429, records every block in the mirror, and counts every request against
+/// the rolling-24 h caps. While a recorded block is running it fails before any request, token
+/// refresh included.
+fn live_session(cli: &Cli, store: &Store) -> Result<auth::LiveSession> {
+    ensure_not_blocked(store, SPOTIFY)?;
+    let budget = request_budget(SPOTIFY_BUDGET_ENV, RequestBudget::SPOTIFY)?;
+    let gate = quota_gate(&db_path(cli), DailyCaps::from_env()?)?;
+    let mut session = auth::live_session(&auth_path(cli), RetryPolicy::PATIENT)?;
+    session.client = session
+        .client
+        .with_budget(budget)
+        .with_rate_block_hook(rate_block_recorder(db_path(cli)))
+        .with_quota_gate(gate);
+    Ok(session)
+}
+
+/// Appends what the run already did to an upstream error, so the caller knows it can resume.
+fn resumable_error(mut err: SpotiError, progress: &str, fix: &str) -> SpotiError {
+    err.message = format!("{} ({progress})", err.message);
+    err.with_fix(fix)
 }
 
 fn block_on_async<F: std::future::Future>(fut: F) -> Result<F::Output> {
@@ -1485,7 +2196,11 @@ fn artist_links(items: &[RemoteItem]) -> Vec<(String, Vec<String>)> {
 
 /// Current UTC time as `YYYY-MM-DDTHH:MM:SSZ`.
 fn utc_now_iso() -> String {
-    let secs = auth::now_secs();
+    utc_iso(auth::now_secs())
+}
+
+/// Unix seconds as `YYYY-MM-DDTHH:MM:SSZ`.
+fn utc_iso(secs: u64) -> String {
     let days = (secs / 86_400) as i64;
     let rem = secs % 86_400;
     // Howard Hinnant's civil_from_days.
@@ -1548,12 +2263,17 @@ fn execute_command(cli: &Cli, format: OutputFormat, warnings: &[String]) -> Resu
                 "contract_version": 1,
                 "formats": ["toon", "json", "jsonl", "compact", "human"],
                 "search_modes": ["lexical", "hybrid", "semantic"],
-                "spotify_2026_limits": {
-                    "playlist_items_read_max": PLAYLIST_ITEMS_READ_LIMIT,
-                    "playlist_items_write_max": PLAYLIST_ITEMS_WRITE_LIMIT,
-                    "library_uris_batch_max": LIBRARY_URIS_BATCH_LIMIT,
-                    "catalog_search_dev_max": CATALOG_SEARCH_DEV_LIMIT,
-                    "reccobeats_batch_max": RECCOBEATS_BATCH_LIMIT,
+                // Every upstream limit spoticli relies on: value, status
+                // (documented | observed | chosen) and source URL.
+                "upstream_limits": limits::TABLE,
+                "request_budgets": {
+                    "spotify": budget_text(RequestBudget::SPOTIFY),
+                    "spotify_env_override": SPOTIFY_BUDGET_ENV,
+                    "reccobeats": budget_text(RequestBudget::RECCOBEATS),
+                    "reccobeats_env_override": RECCOBEATS_BUDGET_ENV,
+                    "daily_caps_env_override": DAILY_CAPS_ENV,
+                    "on_429": "first: wait Retry-After, retry once at half speed; second, QUOTA_EXCEEDED, or Retry-After > 300 s: stop, record the block in the mirror, fail fast until it ends",
+                    "on_daily_cap": "the request is not sent; sync, enrich and plan apply stop at a resumable point with E_QUOTA and retry_after",
                 },
                 "features": [
                     "sqlite_wal_fts5_mirror",
@@ -1669,11 +2389,39 @@ fn execute_command(cli: &Cli, format: OutputFormat, warnings: &[String]) -> Resu
             let summary = store.triage()?;
             let auth_data = auth_state(cli)?;
             let logged_in = auth_data["logged_in"].as_bool().unwrap_or(false);
+            // The block state comes from the mirror: `doctor` never calls an upstream.
+            let spotify_limits = rate_limit_state(
+                &store,
+                SPOTIFY,
+                request_budget(SPOTIFY_BUDGET_ENV, RequestBudget::SPOTIFY)?,
+            )?;
+            let reccobeats_limits = rate_limit_state(
+                &store,
+                RECCOBEATS,
+                request_budget(RECCOBEATS_BUDGET_ENV, RequestBudget::RECCOBEATS)?,
+            )?;
+            let spotify_blocked_until = spotify_limits["until"].as_str().map(str::to_owned);
+            let outcome_kind = if !logged_in {
+                "needs_auth"
+            } else if spotify_blocked_until.is_some() {
+                "rate_limited"
+            } else {
+                "healthy"
+            };
+            let blocked_why = spotify_blocked_until.as_ref().map(|until| {
+                format!("Spotify blocked until {until}; live commands fail fast until then")
+            });
             let data = serde_json::json!({
-                "outcome_kind": if logged_in { "healthy" } else { "needs_auth" },
+                "outcome_kind": outcome_kind,
                 "mirror_path": db_path.file_name().and_then(|s| s.to_str()).unwrap_or("mirror.sqlite3"),
                 "sqlite_wal_fts5": "ok",
                 "auth": auth_data,
+                "rate_limits": {
+                    "spotify": spotify_limits,
+                    "spotify_quota_24h": daily_quota_state(&store)?,
+                    "reccobeats": reccobeats_limits,
+                    "genres_unavailable_since": store.get_meta(GENRES_UNAVAILABLE_KEY)?,
+                },
                 "playlists_mirrored": summary.playlists_total,
                 "tracks_with_audio_features": summary.enriched_tracks,
                 "tracks_with_tags": summary.tagged_tracks,
@@ -1685,6 +2433,8 @@ fn execute_command(cli: &Cli, format: OutputFormat, warnings: &[String]) -> Resu
                     "spoticli auth login --client-id <id>",
                     "no Spotify login yet",
                 )
+            } else if let Some(why) = blocked_why.as_deref() {
+                ("wait", "spoticli doctor", why)
             } else if summary.playlists_total == 0 {
                 ("sync", "spoticli sync", "mirror is empty")
             } else if summary.enriched_tracks == 0 && summary.tagged_tracks == 0 {
@@ -1735,6 +2485,12 @@ fn execute_command(cli: &Cli, format: OutputFormat, warnings: &[String]) -> Resu
                 timeout_secs,
             } => {
                 let path = auth_path(cli);
+                // Login reads `GET /me`, so it honours a recorded block too. A mirror that
+                // does not exist yet has no block and is not created here.
+                let mirror = db_path(cli);
+                if mirror.exists() {
+                    ensure_not_blocked(&Store::open(&mirror)?, SPOTIFY)?;
+                }
                 let client_id = match client_id {
                     Some(id) => id.trim().to_owned(),
                     None => auth::load(&path)?.map(|a| a.client_id).ok_or_else(|| {
@@ -1750,6 +2506,7 @@ fn execute_command(cli: &Cli, format: OutputFormat, warnings: &[String]) -> Resu
                     redirect_uri: redirect_uri.clone(),
                     open_browser: !*no_browser,
                     timeout: std::time::Duration::from_secs(*timeout_secs),
+                    on_rate_block: Some(rate_block_recorder(mirror)),
                 };
                 let stored = block_on_async(auth::login(&path, &opts))??;
                 let data = serde_json::json!({
@@ -1775,7 +2532,8 @@ fn execute_command(cli: &Cli, format: OutputFormat, warnings: &[String]) -> Resu
         },
         Command::Sync { full } => {
             let mut store = open_store(cli)?;
-            let auth::LiveSession { client, user_id } = live_session(cli)?;
+            let auth::LiveSession { client, user_id } = live_session(cli, &store)?;
+            let budget = request_budget(SPOTIFY_BUDGET_ENV, RequestBudget::SPOTIFY)?;
             let my_user = match user_id {
                 Some(id) => id,
                 None => block_on_async(client.current_user())??.id,
@@ -1794,14 +2552,36 @@ fn execute_command(cli: &Cli, format: OutputFormat, warnings: &[String]) -> Resu
                 store.latest_liked_watermark()?
             };
 
-            let (
-                playlists_hydrated,
-                playlists_skipped,
-                playlists_restricted,
-                playlists_forgotten,
-                liked_synced,
-                liked_pruned,
-            ) = block_on_async(async {
+            // Before the first request: what this sync costs when every playlist the mirror
+            // knows has changed and Liked Songs is read in full. Playlists the mirror does not
+            // know yet are not in it, and an empty mirror gives no estimate; the listing gives
+            // the exact one below.
+            let liked_pages = pages(prev_liked_count, SAVED_TRACKS_PAGE_LIMIT) as u64;
+            let estimate_from_mirror = if existing.is_empty() {
+                None
+            } else {
+                let item_pages: u64 = existing
+                    .values()
+                    .map(|p| pages(p.item_count.unwrap_or(0), PLAYLIST_ITEMS_READ_LIMIT) as u64)
+                    .sum();
+                let need = RequestNeed {
+                    read: pages(existing.len(), PLAYLISTS_PAGE_LIMIT) as u64
+                        + item_pages
+                        + liked_pages,
+                    ..RequestNeed::default()
+                };
+                let estimate = RequestEstimate::for_run(&store, budget, need)?;
+                if progress || !estimate.fits_now {
+                    eprintln!(
+                        "spoticli sync: from the mirror, if every known playlist changed: {}",
+                        estimate.summary()
+                    );
+                }
+                Some(estimate)
+            };
+            let mut estimate_after_listing = None;
+
+            let synced = block_on_async(async {
                 let remote_lists = client.list_user_playlists().await?;
                 let remote_ids: HashSet<String> =
                     remote_lists.iter().map(|m| m.id.clone()).collect();
@@ -1815,14 +2595,45 @@ fn execute_command(cli: &Cli, format: OutputFormat, warnings: &[String]) -> Resu
                 let mut skipped = 0usize;
                 let mut restricted = 0usize;
 
-                for meta in remote_lists {
-                    let owned_by_me = meta.owner_id.eq_ignore_ascii_case(&my_user);
-                    let unchanged = !*full
+                // A playlist whose `snapshot_id` matches the mirrored one costs no request.
+                let is_unchanged = |meta: &RemotePlaylistMeta| {
+                    !*full
                         && existing.get(&meta.id).is_some_and(|prev| {
                             prev.coverage == Coverage::Complete
                                 && prev.snapshot_id.is_some()
                                 && prev.snapshot_id == meta.snapshot_id
-                        });
+                        })
+                };
+                let (to_fetch, planned_requests) = remote_lists
+                    .iter()
+                    .filter(|meta| !is_unchanged(meta))
+                    .fold((0usize, 0u64), |(count, requests), meta| {
+                        let item_pages =
+                            pages(meta.tracks_total.unwrap_or(0), PLAYLIST_ITEMS_READ_LIMIT);
+                        (count + 1, requests + item_pages as u64)
+                    });
+                // The listing is paid. What is left: one read per page of every changed
+                // playlist, and Liked Songs (one page when the watermark is still on top).
+                let need = RequestNeed {
+                    read: planned_requests + if watermark.is_some() { 1 } else { liked_pages },
+                    ..RequestNeed::default()
+                };
+                let estimate = RequestEstimate::for_run(&store, budget, need)?;
+                if progress
+                    || !estimate.fits_now
+                    || estimate.spotify_requests > u64::from(budget.max_requests)
+                {
+                    eprintln!(
+                        "spoticli sync: {to_fetch} playlists to fetch, {} unchanged: {}",
+                        remote_lists.len() - to_fetch,
+                        estimate.summary(),
+                    );
+                }
+                estimate_after_listing = Some(estimate);
+
+                for meta in remote_lists {
+                    let owned_by_me = meta.owner_id.eq_ignore_ascii_case(&my_user);
+                    let unchanged = is_unchanged(&meta);
 
                     store.upsert_playlist_meta(&PlaylistRecord {
                         id: meta.id.clone(),
@@ -1938,11 +2749,40 @@ fn execute_command(cli: &Cli, format: OutputFormat, warnings: &[String]) -> Resu
                     liked_count,
                     pruned,
                 ))
-            })??;
+            })?;
+            let spotify_requests = client.requests_sent();
+            let (
+                playlists_hydrated,
+                playlists_skipped,
+                playlists_restricted,
+                playlists_forgotten,
+                liked_synced,
+                liked_pruned,
+            ) = synced.map_err(|err| {
+                if matches!(
+                    err.code,
+                    ErrorCode::ERateLimited | ErrorCode::EQuota | ErrorCode::ENetwork
+                ) {
+                    resumable_error(
+                        err,
+                        &format!(
+                            "{spotify_requests} Spotify requests sent; playlists already fetched stay mirrored, rerun to fetch the rest"
+                        ),
+                        "spoticli sync",
+                    )
+                } else {
+                    err
+                }
+            })?;
 
             let env = ResponseEnvelope {
                 meta: simple_meta("sync.completed", started),
                 data: serde_json::json!({
+                    "spotify_requests": spotify_requests,
+                    "request_estimate": {
+                        "from_mirror": estimate_from_mirror,
+                        "after_listing": estimate_after_listing,
+                    },
                     "user_id": my_user,
                     "playlists_hydrated": playlists_hydrated,
                     "playlists_unchanged_skipped": playlists_skipped,
@@ -1964,22 +2804,114 @@ fn execute_command(cli: &Cli, format: OutputFormat, warnings: &[String]) -> Resu
         Command::Enrich {
             skip_features,
             skip_genres,
+            recheck_genres,
+            artist_budget,
         } => {
             let mut store = open_store(cli)?;
             let progress = std::io::IsTerminal::is_terminal(&std::io::stderr());
+            let mut out_warnings = warnings.to_vec();
             let mut features_looked_up = 0usize;
             let mut features_found = 0usize;
             let mut artists_fetched = 0usize;
             let mut track_tag_updates = 0usize;
+            let mut reccobeats_requests = 0u64;
+            let mut spotify_requests = 0u64;
             let mut stopped: Option<SpotiError> = None;
 
-            if !*skip_features {
-                let pending = store.pending_feature_lookups()?;
+            // Plan both phases before the first request: a recorded block on an upstream this
+            // run needs fails it here, and the planned request counts are printed.
+            let pending_features = if *skip_features {
+                Vec::new()
+            } else {
+                store.pending_feature_lookups()?
+            };
+            if !pending_features.is_empty() {
+                ensure_not_blocked(&store, RECCOBEATS)?;
+            }
+            if *recheck_genres {
+                store.delete_meta(GENRES_UNAVAILABLE_KEY)?;
+            }
+            let mut genres_unavailable_since = store.get_meta(GENRES_UNAVAILABLE_KEY)?;
+            let pending_artists = if *skip_genres {
+                Vec::new()
+            } else {
+                store.pending_artist_lookups()?
+            };
+            // Each artist costs one catalog quota unit. The ledger says how many are left in
+            // the rolling 24 h; `--artist-budget` can only lower that.
+            let caps = DailyCaps::from_env()?;
+            let usage = QuotaUsage::load(&store, auth::now_secs())?;
+            let artist_lookups_today = usage.used(Some(QuotaBucket::Catalog));
+            let artist_cap = caps.catalog.min(*artist_budget);
+            let artists_planned: &[String] = if genres_unavailable_since.is_some() {
+                &[]
+            } else {
+                let allowed = artist_cap
+                    .saturating_sub(artist_lookups_today)
+                    .min(caps.total.saturating_sub(usage.used(None)));
+                let allowed = usize::try_from(allowed).unwrap_or(usize::MAX);
+                &pending_artists[..pending_artists.len().min(allowed)]
+            };
+            let artist_lookups_deferred = pending_artists.len() - artists_planned.len();
+            if let Some(since) = genres_unavailable_since
+                .as_deref()
+                .filter(|_| artist_lookups_deferred > 0)
+            {
+                out_warnings.push(format!(
+                    "W_GENRES_UNAVAILABLE: genre phase skipped, {artist_lookups_deferred} artist lookups not sent: Spotify returned no genres for a full batch of {GENRE_PROBE_BATCH} artists on {since} (`spoticli enrich --recheck-genres` probes again)"
+                ));
+            } else if artist_lookups_deferred > 0 {
+                out_warnings.push(format!(
+                    "W_ARTIST_BUDGET: {artist_lookups_deferred} artist lookups deferred: the cap is {artist_cap} catalog units per 24 h and {artist_lookups_today} are used (rerun later; `spoticli doctor` shows the quota ledger)"
+                ));
+            }
+            let session = if artists_planned.is_empty() {
+                None
+            } else {
+                Some(live_session(cli, &store)?)
+            };
+            let batches = pending_features.len().div_ceil(RECCOBEATS_BATCH_LIMIT);
+            let reccobeats_budget =
+                request_budget(RECCOBEATS_BUDGET_ENV, RequestBudget::RECCOBEATS)?;
+            // Genres count as unavailable when the mirror has never seen one and the first
+            // full probe batch of artists Spotify knows comes back without any. Until a
+            // genre is seen, the first request carries only the probe batch.
+            let genres_seen_before = store.artists_with_genres()? > 0;
+            let probe = if genres_seen_before {
+                0
+            } else {
+                GENRE_PROBE_BATCH.min(artists_planned.len())
+            };
+            let artist_requests = usize::from(probe > 0)
+                + (artists_planned.len() - probe).div_ceil(ARTISTS_BATCH_LIMIT);
+            let estimate = RequestEstimate::new(
+                &usage,
+                caps,
+                request_budget(SPOTIFY_BUDGET_ENV, RequestBudget::SPOTIFY)?,
+                RequestNeed {
+                    catalog_requests: artist_requests as u64,
+                    catalog_units: artists_planned.len() as u64,
+                    ..RequestNeed::default()
+                },
+            );
+            let reccobeats_duration_s = paced_secs(batches as u64, reccobeats_budget);
+            if batches > 0 || !artists_planned.is_empty() {
+                eprintln!(
+                    "spoticli enrich: plan: {batches} ReccoBeats requests (audio features, {RECCOBEATS_BATCH_LIMIT} tracks each), {} at {}; up to {} ({ARTISTS_BATCH_LIMIT} artists per request; stops after {GENRE_PROBE_BATCH} artists when genres come back empty)",
+                    duration_text(reccobeats_duration_s),
+                    budget_text(reccobeats_budget),
+                    estimate.summary(),
+                );
+            }
+
+            if !pending_features.is_empty() {
+                let pending = &pending_features;
                 let recco = ReccoBeatsClient::new(
                     std::env::var("RECCOBEATS_BASE_URL")
                         .unwrap_or_else(|_| RECCOBEATS_BASE_URL.to_owned()),
-                )?;
-                let batches = pending.len().div_ceil(RECCOBEATS_BATCH_LIMIT);
+                )?
+                .with_budget(reccobeats_budget)
+                .with_rate_block_hook(rate_block_recorder(db_path(cli)));
                 let outcome = block_on_async(async {
                     for (idx, chunk) in pending.chunks(RECCOBEATS_BATCH_LIMIT).enumerate() {
                         let found = recco.fetch_audio_features_batch(chunk).await?;
@@ -1995,37 +2927,85 @@ fn execute_command(cli: &Cli, format: OutputFormat, warnings: &[String]) -> Resu
                     }
                     Ok::<_, SpotiError>(())
                 })?;
+                reccobeats_requests = recco.requests_sent();
                 stopped = outcome.err();
             }
 
-            if stopped.is_none() && !*skip_genres {
-                let pending = store.pending_artist_lookups()?;
-                if !pending.is_empty() {
-                    let session = live_session(cli)?;
-                    let outcome = block_on_async(async {
-                        for (idx, artist_id) in pending.iter().enumerate() {
-                            let (name, genres) = match session.client.get_artist(artist_id).await {
-                                Ok(info) => (info.name, info.genres),
-                                // Unknown to the catalog: record it so reruns skip it.
-                                Err(err) if err.code == ErrorCode::ENotFound => {
-                                    (String::new(), Vec::new())
-                                }
-                                Err(err) => return Err(err),
-                            };
+            if stopped.is_none()
+                && let Some(session) = &session
+            {
+                let mut probed = 0usize;
+                let mut probed_with_genres = 0usize;
+                let outcome = block_on_async(async {
+                    let mut rest = artists_planned;
+                    while !rest.is_empty() {
+                        // The first request is the probe: no more artists than the verdict
+                        // needs. After it, full batches.
+                        let size = if probed == 0 && !genres_seen_before {
+                            GENRE_PROBE_BATCH
+                        } else {
+                            ARTISTS_BATCH_LIMIT
+                        };
+                        let (batch, tail) = rest.split_at(size.min(rest.len()));
+                        rest = tail;
+                        let fetched_at = utc_now_iso();
+                        for (artist_id, info) in
+                            batch.iter().zip(session.client.get_artists(batch).await?)
+                        {
+                            // `None`: unknown to the catalog. Record it so reruns skip it.
+                            let (name, genres) = info.map_or_else(Default::default, |info| {
+                                probed += 1;
+                                probed_with_genres += usize::from(!info.genres.is_empty());
+                                (info.name, info.genres)
+                            });
                             track_tag_updates += store.record_artist_genres(
                                 artist_id,
                                 &name,
                                 &genres,
-                                &utc_now_iso(),
+                                &fetched_at,
                             )?;
                             artists_fetched += 1;
-                            if progress && (idx + 1).is_multiple_of(50) {
-                                eprintln!("spoticli enrich: artists {}/{}", idx + 1, pending.len());
-                            }
                         }
-                        Ok::<_, SpotiError>(())
-                    })?;
-                    stopped = outcome.err();
+                        if !genres_seen_before
+                            && probed_with_genres == 0
+                            && probed >= GENRE_PROBE_BATCH
+                        {
+                            return Ok(true);
+                        }
+                        if progress {
+                            eprintln!(
+                                "spoticli enrich: artists {artists_fetched}/{}",
+                                artists_planned.len()
+                            );
+                        }
+                    }
+                    Ok::<_, SpotiError>(false)
+                })?;
+                spotify_requests = session.client.requests_sent();
+                match outcome {
+                    Ok(true) => {
+                        let since = utc_now_iso();
+                        store.set_meta(GENRES_UNAVAILABLE_KEY, &since)?;
+                        let not_sent = pending_artists.len() - artists_fetched;
+                        let warning = format!(
+                            "W_GENRES_UNAVAILABLE: Spotify returned no genres for the first {GENRE_PROBE_BATCH} artists, so the genre phase stopped and {not_sent} artist lookups were not sent; recorded `{GENRES_UNAVAILABLE_KEY}` so later runs skip it (`spoticli enrich --recheck-genres` probes again; `cluster` falls back to audio features)"
+                        );
+                        eprintln!("spoticli enrich: {warning}");
+                        out_warnings.push(warning);
+                        genres_unavailable_since = Some(since);
+                    }
+                    Ok(false) => {}
+                    // The batch endpoint itself is refused. Single lookups are what ended
+                    // in the 2026-12-09 block, so the genre phase stops instead.
+                    Err(err) if matches!(err.code, ErrorCode::EScope | ErrorCode::ENotFound) => {
+                        let warning = format!(
+                            "W_ARTIST_BATCH_UNAVAILABLE: Spotify refused `GET /artists?ids=` ({}); the genre phase stopped after {artists_fetched} artists and sends no single lookups (`cluster` falls back to audio features)",
+                            err.message
+                        );
+                        eprintln!("spoticli enrich: {warning}");
+                        out_warnings.push(warning);
+                    }
+                    Err(err) => stopped = Some(err),
                 }
             }
 
@@ -2040,23 +3020,28 @@ fn execute_command(cli: &Cli, format: OutputFormat, warnings: &[String]) -> Resu
                 Some(store.pending_artist_lookups()?.len())
             };
             if let Some(err) = stopped {
-                let mut resumable = SpotiError::new(
-                    err.code,
-                    format!(
-                        "{} (progress saved: {features_found} tracks with features, {artists_fetched} artists fetched; rerun to resume)",
-                        err.message
+                return Err(resumable_error(
+                    err,
+                    &format!(
+                        "progress saved: {features_found} tracks with features, {artists_fetched} artists fetched; {reccobeats_requests} ReccoBeats and {spotify_requests} Spotify requests sent; rerun to resume"
                     ),
-                )
-                .with_fix("spoticli enrich");
-                if let Some(wait) = err.retry_after_s {
-                    resumable = resumable.with_retry_after(wait);
-                }
-                return Err(resumable);
+                    "spoticli enrich",
+                ));
             }
             let summary = store.triage()?;
             let env = ResponseEnvelope {
                 meta: simple_meta("enrich.completed", started),
                 data: serde_json::json!({
+                    "reccobeats_requests": reccobeats_requests,
+                    "spotify_requests": spotify_requests,
+                    "request_estimate": {
+                        "reccobeats_requests": batches,
+                        "reccobeats_duration_s": reccobeats_duration_s,
+                        "reccobeats_budget": budget_text(reccobeats_budget),
+                        "spotify": estimate,
+                    },
+                    "genres_unavailable": genres_unavailable_since.is_some(),
+                    "artist_lookups_deferred": artist_lookups_deferred,
                     "features_looked_up": features_looked_up,
                     "features_found": features_found,
                     "artists_fetched": artists_fetched,
@@ -2067,7 +3052,7 @@ fn execute_command(cli: &Cli, format: OutputFormat, warnings: &[String]) -> Resu
                     "remaining_feature_lookups": remaining_features,
                     "remaining_artist_lookups": remaining_artists,
                 }),
-                warnings: warnings.to_vec(),
+                warnings: out_warnings,
                 next_steps: vec![NextStep {
                     action: "audit".to_owned(),
                     cmd: "spoticli audit potpourri".to_owned(),
@@ -2938,12 +3923,26 @@ fn execute_command(cli: &Cli, format: OutputFormat, warnings: &[String]) -> Resu
                     let plan: CompiledPlan = serde_json::from_str(&json_str).map_err(|err| {
                         SpotiError::new(ErrorCode::EInternal, format!("corrupt plan json: {err}"))
                     })?;
-                    let (data, full_step) = render_plan_data(&plan, *full)?;
+                    let (mut data, full_step) = render_plan_data(&plan, *full)?;
+                    // What `plan apply` would cost now: requests, duration, daily quota.
+                    let mut out_warnings = warnings.to_vec();
+                    let estimate = plan_estimate(&store, &plan, |_| false, &mut out_warnings)?;
+                    if let Some(fields) = data.as_object_mut() {
+                        fields.insert(
+                            "request_estimate".to_owned(),
+                            serde_json::to_value(&estimate).map_err(|err| {
+                                SpotiError::new(
+                                    ErrorCode::EInternal,
+                                    format!("encode estimate: {err}"),
+                                )
+                            })?,
+                        );
+                    }
                     let next_steps = full_step.into_iter().collect();
                     let env = ResponseEnvelope {
                         meta: simple_meta("plan.show", started),
                         data,
-                        warnings: warnings.to_vec(),
+                        warnings: out_warnings,
                         next_steps,
                     };
                     render_value(&env, format)
@@ -2976,14 +3975,23 @@ fn execute_command(cli: &Cli, format: OutputFormat, warnings: &[String]) -> Resu
                     })?;
                     verify_expected_digest(&plan, expect)?;
 
-                    let mut port = SpotifyRemotePort::new(live_session(cli)?);
+                    // Before the first request: what the plan costs, against the window
+                    // budget and the daily caps. A plan that fits after a wait is refused
+                    // here; a plan larger than one day runs in daily slices.
+                    let mut out_warnings = warnings.to_vec();
+                    let estimate = plan_estimate(&store, &plan, |_| false, &mut out_warnings)?;
+                    estimate.refuse_if_waiting_helps("plan apply")?;
+                    if std::io::IsTerminal::is_terminal(&std::io::stderr()) {
+                        eprintln!("spoticli plan apply: {}", estimate.summary());
+                    }
+
+                    let mut port = SpotifyRemotePort::new(live_session(cli, &store)?);
                     let run_id = next_run_id(&store)?;
                     let mut run = RunRecord::new(run_id.clone(), &plan);
 
                     let exec_res =
                         block_on_async(execute_or_resume_plan(&mut run, &plan, &mut port))?;
                     persist_run(&store, &run)?;
-                    let mut out_warnings = warnings.to_vec();
                     let my_user = port.user_id.clone();
                     block_on_async(refresh_mirror_after_run(
                         &mut store,
@@ -3000,7 +4008,7 @@ fn execute_command(cli: &Cli, format: OutputFormat, warnings: &[String]) -> Resu
 
                     let env = ResponseEnvelope {
                         meta: simple_meta("plan.applied", started),
-                        data: run,
+                        data: run_data(&run, &estimate, port.client.requests_sent())?,
                         warnings: out_warnings,
                         next_steps: vec![NextStep {
                             action: "undo_plan".to_owned(),
@@ -3059,12 +4067,29 @@ fn execute_command(cli: &Cli, format: OutputFormat, warnings: &[String]) -> Resu
                         SpotiError::new(ErrorCode::EInternal, format!("corrupt plan json: {err}"))
                     })?;
 
-                    let mut port = SpotifyRemotePort::new(live_session(cli)?);
+                    // The same guard as `plan apply`, for the steps that are still open.
+                    let mut out_warnings = warnings.to_vec();
+                    let confirmed: Vec<bool> = run
+                        .step_states
+                        .iter()
+                        .map(|state| matches!(state, StepState::Confirmed { .. }))
+                        .collect();
+                    let estimate = plan_estimate(
+                        &store,
+                        &plan,
+                        |idx| confirmed.get(idx).copied().unwrap_or(false),
+                        &mut out_warnings,
+                    )?;
+                    estimate.refuse_if_waiting_helps("run resume")?;
+                    if std::io::IsTerminal::is_terminal(&std::io::stderr()) {
+                        eprintln!("spoticli run resume: {}", estimate.summary());
+                    }
+
+                    let mut port = SpotifyRemotePort::new(live_session(cli, &store)?);
 
                     let exec_res =
                         block_on_async(execute_or_resume_plan(&mut run, &plan, &mut port))?;
                     persist_run(&store, &run)?;
-                    let mut out_warnings = warnings.to_vec();
                     let my_user = port.user_id.clone();
                     block_on_async(refresh_mirror_after_run(
                         &mut store,
@@ -3080,7 +4105,7 @@ fn execute_command(cli: &Cli, format: OutputFormat, warnings: &[String]) -> Resu
 
                     let env = ResponseEnvelope {
                         meta: simple_meta("run.resumed", started),
-                        data: run,
+                        data: run_data(&run, &estimate, port.client.requests_sent())?,
                         warnings: out_warnings,
                         next_steps: Vec::new(),
                     };
@@ -3708,4 +4733,104 @@ pub fn seed_demo_store(path: &Path) -> Result<()> {
     let _ = parse_query("bpm:120..130")?;
     let _ = Store::open(path)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HOUR: u64 = QUOTA_HOUR_SECS;
+    const DAY: u64 = limits::DAILY_WINDOW_SECS;
+
+    /// The quota ledger depends on the clock, and the binary reads the system clock. This
+    /// test drives the real store and ledger code with chosen times instead.
+    #[test]
+    fn quota_ledger_counts_a_rolling_24_hours_and_says_when_a_run_fits() {
+        let db = std::env::temp_dir().join(format!(
+            "spoticli_quota_ledger_{}_{}.sqlite3",
+            std::process::id(),
+            auth::now_secs()
+        ));
+        let store = Store::open(&db).expect("open test mirror");
+        let caps = DailyCaps::BUILT_IN;
+        let (write, read) = (QuotaBucket::Write.as_str(), QuotaBucket::Read.as_str());
+        let add = |bucket, hour, units| {
+            store
+                .add_quota_units(QUOTA_UPSTREAM, bucket, hour, units)
+                .expect("count units");
+        };
+        let at = |now| QuotaUsage::load(&store, now).expect("load ledger");
+
+        // 250 writes in hour 0 (two counts into one counter), 50 writes and 700 reads in hour 5.
+        let t0 = 1_800_000_000 / HOUR * HOUR;
+        add(write, t0, 200);
+        add(write, t0, 50);
+        add(write, t0 + 5 * HOUR, 50);
+        add(read, t0 + 5 * HOUR, 700);
+
+        // Hour 6: the write cap of 300 is full.
+        let usage = at(t0 + 6 * HOUR);
+        assert_eq!(usage.used(Some(QuotaBucket::Write)), 300);
+        assert_eq!(usage.used(None), 1_000);
+        assert_eq!(
+            usage.wait_secs(Some(QuotaBucket::Write), caps.write, 1),
+            19 * HOUR,
+            "one more write fits when hour 0 is 24 h old"
+        );
+        assert_eq!(
+            usage.wait_secs(Some(QuotaBucket::Write), caps.write, 251),
+            DAY,
+            "251 more writes need hour 5 gone too"
+        );
+        assert_eq!(usage.wait_secs(None, caps.total, 100), 0);
+        assert_eq!(usage.wait_secs(None, caps.total, 101), 19 * HOUR);
+
+        // Removing 7,900 Liked Songs is 198 requests of 40 URIs: one day of writes, but not
+        // this day.
+        let liked_removal = RequestNeed {
+            write: 198,
+            ..RequestNeed::default()
+        };
+        let busy = RequestEstimate::new(&usage, caps, RequestBudget::SPOTIFY, liked_removal);
+        assert!(!busy.fits_now);
+        assert_eq!(busy.fits_in_s, Some(19 * HOUR));
+        assert_eq!(busy.days_needed, 1);
+        assert!(busy.refuse_if_waiting_helps("plan apply").is_err());
+
+        // A counter stays until its whole hour is 24 h old, then leaves the mirror.
+        assert_eq!(at(t0 + DAY + HOUR - 1).used(Some(QuotaBucket::Write)), 300);
+        assert_eq!(at(t0 + DAY + HOUR).used(Some(QuotaBucket::Write)), 50);
+        assert_eq!(at(t0 + DAY + 6 * HOUR).used(None), 0);
+        assert!(
+            store
+                .quota_units_since(QUOTA_UPSTREAM, 0)
+                .expect("read ledger")
+                .is_empty()
+        );
+
+        // The planned reorganization on an empty ledger: 198 Liked Songs removals, 7 album
+        // saves, 100 renames and 10 adds are 315 writes; about 80 reads verify the adds and
+        // refresh the mirror (assumed: 300 tracks into 10 playlists of 100).
+        let empty = at(t0 + 3 * DAY);
+        let reorganization = RequestNeed {
+            read: 80,
+            write: 315,
+            ..RequestNeed::default()
+        };
+        let plan = RequestEstimate::new(&empty, caps, RequestBudget::SPOTIFY, reorganization);
+        assert_eq!(plan.spotify_requests, 395);
+        assert_eq!(plan.duration_s, 237, "395 requests, one per 600 ms");
+        assert_eq!(
+            plan.days_needed, 2,
+            "315 writes against a cap of 300 per 24 h"
+        );
+        assert_eq!(
+            plan.fits_in_s, None,
+            "waiting does not make it fit in one day"
+        );
+        assert!(plan.refuse_if_waiting_helps("plan apply").is_ok());
+        let liked_only = RequestEstimate::new(&empty, caps, RequestBudget::SPOTIFY, liked_removal);
+        assert!(liked_only.fits_now);
+        assert_eq!(liked_only.days_needed, 1);
+    }
 }

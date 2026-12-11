@@ -637,6 +637,23 @@ impl Store {
         self.string_column("SELECT id FROM artists WHERE fetched_at IS NULL ORDER BY id")
     }
 
+    /// Fetched artists that have at least one genre. Zero after a full probe batch means
+    /// Spotify does not serve genres to this app.
+    pub fn artists_with_genres(&self) -> Result<usize> {
+        self.count_artists("fetched_at IS NOT NULL AND genres <> ''", params![])
+    }
+
+    fn count_artists(&self, filter: &str, args: impl rusqlite::Params) -> Result<usize> {
+        self.conn
+            .query_row(
+                &format!("SELECT COUNT(*) FROM artists WHERE {filter}"),
+                args,
+                |row| row.get::<_, i64>(0),
+            )
+            .map(|n| usize::try_from(n).unwrap_or(0))
+            .map_err(|err| SpotiError::new(ErrorCode::EInternal, format!("count artists: {err}")))
+    }
+
     /// Stores one audio-feature batch and marks every requested track as looked up, so tracks
     /// that `ReccoBeats` does not know are not requested again.
     pub fn record_feature_batch(
@@ -812,6 +829,82 @@ impl Store {
                     format!("get mirror_meta failed: {err}"),
                 )
             })
+    }
+
+    pub fn delete_meta(&self, key: &str) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM mirror_meta WHERE key = ?1", params![key])
+            .map_err(|err| {
+                SpotiError::new(
+                    ErrorCode::EInternal,
+                    format!("delete mirror_meta failed: {err}"),
+                )
+            })?;
+        Ok(())
+    }
+
+    /// Adds `units` to the quota counter of `bucket` for the hour that starts at `hour_unix`
+    /// (`mirror_meta` key `quota.<upstream>.<bucket>.<hour_unix>`). The upsert is one
+    /// statement, so two processes that count at the same time lose nothing.
+    pub fn add_quota_units(
+        &self,
+        upstream: &str,
+        bucket: &str,
+        hour_unix: u64,
+        units: u64,
+    ) -> Result<()> {
+        self.conn
+            .execute(
+                "INSERT INTO mirror_meta (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE
+                 SET value = CAST(CAST(value AS INTEGER) + ?2 AS TEXT)",
+                params![
+                    format!("quota.{upstream}.{bucket}.{hour_unix:010}"),
+                    units.to_string()
+                ],
+            )
+            .map_err(|err| {
+                SpotiError::new(ErrorCode::EInternal, format!("count quota units: {err}"))
+            })?;
+        Ok(())
+    }
+
+    /// The quota counters of `upstream` as `(bucket, hour_unix, units)`, for every hour that
+    /// starts at or after `min_hour_unix`. Older counters are deleted on the way.
+    pub fn quota_units_since(
+        &self,
+        upstream: &str,
+        min_hour_unix: u64,
+    ) -> Result<Vec<(String, u64, u64)>> {
+        let fail =
+            |err| SpotiError::new(ErrorCode::EInternal, format!("read quota counters: {err}"));
+        let prefix = format!("quota.{upstream}.");
+        let mut stmt = self
+            .conn
+            .prepare("SELECT key, value FROM mirror_meta WHERE key LIKE ?1 || '%' ORDER BY key")
+            .map_err(fail)?;
+        let rows = stmt
+            .query_map(params![prefix], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(fail)?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(fail)?;
+        let mut counters = Vec::new();
+        for (key, value) in rows {
+            let parsed = key[prefix.len()..]
+                .rsplit_once('.')
+                .and_then(|(bucket, hour)| Some((bucket, hour.parse::<u64>().ok()?)))
+                .zip(value.parse::<u64>().ok());
+            match parsed {
+                Some(((bucket, hour), units)) if hour >= min_hour_unix => {
+                    counters.push((bucket.to_owned(), hour, units));
+                }
+                // Out of the window, or not a counter this version wrote.
+                _ => self.delete_meta(&key)?,
+            }
+        }
+        Ok(counters)
     }
 
     pub fn mark_history_imported(&self, imported_at: &str) -> Result<()> {
