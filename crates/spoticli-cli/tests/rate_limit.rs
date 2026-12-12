@@ -45,6 +45,8 @@ impl Scripted {
 
 #[derive(Debug, Default)]
 struct Mock {
+    fail_closing_snapshot: bool,
+    append_reply: Option<Value>,
     unplayable: Vec<String>,
     library: Vec<String>,
     foreign: Vec<String>,
@@ -178,6 +180,12 @@ impl Mock {
             }
             // Rename: the mock keeps no names, the request log is what the tests read.
             ("PUT", path) if path.starts_with("/v1/playlists/") && !path.ends_with("/items") => {
+                if let Some((snapshot, _)) = self
+                    .playlists
+                    .get_mut(path.trim_start_matches("/v1/playlists/"))
+                {
+                    *snapshot = format!("renamed_{}", self.log.len());
+                }
                 ok(json!({}))
             }
             ("POST", path) if path.starts_with("/v1/playlists/") && path.ends_with("/items") => {
@@ -197,7 +205,10 @@ impl Mock {
                     Some((snapshot, artists)) if added.len() <= 100 => {
                         artists.extend(added);
                         *snapshot = format!("snap_w{writes}");
-                        ok(json!({"snapshot_id": snapshot}))
+                        ok(self
+                            .append_reply
+                            .clone()
+                            .unwrap_or_else(|| json!({"snapshot_id": snapshot})))
                     }
                     Some(_) => (400, None, json!({"error": "more than 100 uris"})),
                     None => (404, None, json!({"error": "playlist not found"})),
@@ -206,6 +217,11 @@ impl Mock {
             ("GET", path)
                 if path.starts_with("/v1/playlists/") && query == "fields=snapshot_id" =>
             {
+                if self.fail_closing_snapshot
+                    && self.log.iter().filter(|(_, _, t)| t == target).count() == 2
+                {
+                    return ok(json!({}));
+                }
                 match self
                     .playlists
                     .get(path.trim_start_matches("/v1/playlists/"))
@@ -1263,7 +1279,7 @@ async fn happy_path_fetches_every_genre_and_a_second_sync_skips_unchanged_snapsh
     let quota = &doctor["rate_limits"]["spotify_quota_24h"];
     assert_eq!(
         quota["read"],
-        json!({"used_24h": 3, "cap": 800, "left": 797})
+        json!({"used_24h": 3, "cap": 600, "left": 597})
     );
     assert_eq!(
         quota["catalog"],
@@ -1271,7 +1287,7 @@ async fn happy_path_fetches_every_genre_and_a_second_sync_skips_unchanged_snapsh
     );
     assert_eq!(
         quota["total"],
-        json!({"used_24h": 28, "cap": 1100, "left": 1072})
+        json!({"used_24h": 28, "cap": 600, "left": 572})
     );
 
     let items_before = server
@@ -1466,6 +1482,159 @@ async fn sync_213_playlists_uses_100_item_pages_and_exact_read_budget() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn paced_refresh_failure_blocks_new_and_precompiled_writes_until_sync() {
+    // A rename plus nine pages and two snapshots goes beyond the burst of ten.
+    for fail in [true, false] {
+        let server = spawn_mock(Mock::with_artists("long", 801, 801)).await;
+        let db = unique_test_db(if fail {
+            "failed_refresh"
+        } else {
+            "paced_refresh"
+        });
+        let call = |args: &[&str]| run(&db, &server, args);
+        call(&["sync"]).data();
+        let rename = |name: &str| call(&["rename", "p:pl_000", name]);
+        let first = rename("First").data();
+        let next = rename("Next").data();
+        let apply = |plan: &Value| {
+            let mut command = spoticli(&db, &server.base_url);
+            command.env("SPOTICLI_SPOTIFY_BUDGET", "200").args([
+                "plan",
+                "apply",
+                plan["plan_id"].as_str().unwrap(),
+                "--expect",
+                plan["digest"].as_str().unwrap(),
+            ]);
+            finish(command)
+        };
+        server.lock().fail_closing_snapshot = fail;
+        let start = server.lock().log.len();
+        let result = apply(&first);
+        assert_eq!(result.data()["status"], "completed");
+        let mock = server.lock();
+        let requests = &mock.log[start..];
+        assert_eq!(requests.len(), 12);
+        assert_eq!(requests[0].1, "PUT");
+        assert!(requests[11].2.ends_with("?fields=snapshot_id"));
+        assert!(requests[11].0.duration_since(requests[0].0).as_millis() >= 280);
+        let snapshot = mock.playlists["pl_000"].0.clone();
+        drop(mock);
+        assert_eq!(result.warnings().contains("W_MIRROR_STALE"), fail);
+        if fail {
+            let row = Store::open(&db)
+                .unwrap()
+                .list_playlists()
+                .unwrap()
+                .remove(0);
+            assert!(row.snapshot_id.is_none() && row.latest_view_id.is_none());
+            for blocked in [rename("Blocked"), apply(&next)] {
+                assert_eq!(blocked.error()["code"], "E_STALE");
+                assert!(blocked.stderr.contains("sync first"));
+            }
+            assert_eq!(server.lock().log.len(), start + 12);
+            call(&["sync"]).data();
+            rename("Recovered").data();
+        }
+        let row = Store::open(&db)
+            .unwrap()
+            .resolve_playlist("p:pl_000")
+            .unwrap();
+        assert_eq!(row.snapshot_id, Some(snapshot));
+        assert_eq!(row.item_count, Some(801));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn standalone_add_checks_snapshot_and_reuses_verified_pages_in_five_requests() {
+    for size in [5, 100] {
+        let server = spawn_mock(Mock::with_artists("add", 2 * size, size)).await;
+        let db = unique_test_db("bounded_add");
+        let call = |args: &[&str]| run(&db, &server, args);
+        call(&["sync"]).data();
+        let plan = call(&["add", "p:pl_000", "--to", "p:pl_001"]).data();
+        let args = [
+            "plan",
+            "apply",
+            plan["plan_id"].as_str().unwrap(),
+            "--expect",
+            plan["digest"].as_str().unwrap(),
+        ];
+        let start = server.lock().log.len();
+        let result = call(&args).data();
+        let expected = if size == 5 { 4 } else { 5 };
+        assert_eq!(result["spotify_requests"], expected);
+        assert_eq!(result["request_estimate"]["spotify_requests"], expected);
+        let mock = server.lock();
+        let requests = &mock.log[start..];
+        assert_eq!(requests.len(), expected);
+        assert!(requests[0].2.ends_with("?fields=snapshot_id"));
+        assert_eq!(requests[1].1, "POST");
+        assert!(requests[2].2.ends_with("/items?limit=100&offset=0"));
+        assert!(requests[expected - 1].2.ends_with("?fields=snapshot_id"));
+        let store = Store::open(&db).unwrap();
+        let pl = store.resolve_playlist("p:pl_001").unwrap();
+        assert_eq!(pl.snapshot_id.as_ref(), Some(&mock.playlists["pl_001"].0));
+        assert_eq!(
+            store.load_playlist_occurrences(&pl).unwrap().len(),
+            2 * size
+        );
+        drop(mock);
+        // A replay must check the changed snapshot and verify the existing tail without appending again.
+        call(&args).data();
+        assert_eq!(server.lock().count("POST", "/v1/playlists/"), 1);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn missing_or_outdated_post_snapshot_requires_guarded_readback_without_reposting() {
+    for (reply, expected) in [(json!({}), 5), (json!({"snapshot_id":"superseded"}), 7)] {
+        let mut mock = Mock::with_artists("guard", 4, 2);
+        mock.append_reply = Some(reply);
+        let server = spawn_mock(mock).await;
+        let db = unique_test_db("post_fallback");
+        let call = |args: &[&str]| run(&db, &server, args);
+        call(&["sync"]).data();
+        let plan = call(&["add", "p:pl_000", "--to", "p:pl_001"]).data();
+        let result = call(&[
+            "plan",
+            "apply",
+            plan["plan_id"].as_str().unwrap(),
+            "--expect",
+            plan["digest"].as_str().unwrap(),
+        ])
+        .data();
+        assert_eq!(result["spotify_requests"], expected);
+        let row = Store::open(&db)
+            .unwrap()
+            .resolve_playlist("p:pl_001")
+            .unwrap();
+        assert_eq!(row.item_count, Some(4));
+        let mock = server.lock();
+        assert_eq!(mock.count("POST", "/v1/playlists/"), 1);
+        assert_eq!(row.snapshot_id.as_ref(), Some(&mock.playlists["pl_001"].0));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn changed_append_base_never_posts_against_stale_slots() {
+    let server = spawn_mock(Mock::with_artists("base", 4, 2)).await;
+    let db = unique_test_db("stale_append");
+    let call = |args: &[&str]| run(&db, &server, args);
+    call(&["sync"]).data();
+    let plan = call(&["add", "p:pl_000", "--to", "p:pl_001"]).data();
+    server.lock().playlists.get_mut("pl_001").unwrap().0 = "phone_edit".into();
+    let result = call(&[
+        "plan",
+        "apply",
+        plan["plan_id"].as_str().unwrap(),
+        "--expect",
+        plan["digest"].as_str().unwrap(),
+    ]);
+    assert_eq!(result.error()["code"], "E_SNAPSHOT_CONFLICT");
+    assert_eq!(server.lock().count("POST", "/v1/playlists/"), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn plan_apply_estimates_writes_and_never_crosses_the_daily_write_cap() {
     // `pl_000` holds 250 tracks, `pl_001` holds 10.
     let server = spawn_mock(Mock::with_artists("w", 260, 250)).await;
@@ -1481,7 +1650,7 @@ async fn plan_apply_estimates_writes_and_never_crosses_the_daily_write_cap() {
         mock.count("POST", "/v1/playlists/") + mock.count("PUT", "/v1/playlists/")
     };
 
-    // One rename: one write request, reported with its estimate.
+    // One rename plus the bracketed one-page readback of the new snapshot and slots.
     let rename = run(&db, &server, &["rename", "Playlist pl_001", "Renamed"]).data();
     let renamed = run(
         &db,
@@ -1496,8 +1665,8 @@ async fn plan_apply_estimates_writes_and_never_crosses_the_daily_write_cap() {
     )
     .data();
     assert_eq!(renamed["status"], "completed");
-    assert_eq!(renamed["spotify_requests"], 1);
-    assert_eq!(renamed["request_estimate"]["spotify_requests"], 1);
+    assert_eq!(renamed["spotify_requests"], 4);
+    assert_eq!(renamed["request_estimate"]["spotify_requests"], 4);
     assert_eq!(
         renamed["request_estimate"]["quota_24h"]["write"],
         json!({"needed": 1, "used_24h": 0, "cap": 300, "left": 300})
@@ -1506,19 +1675,19 @@ async fn plan_apply_estimates_writes_and_never_crosses_the_daily_write_cap() {
     assert_eq!(ledger_units(&db, "write"), 1);
 
     // Append the 250 tracks of `pl_000` to the 10 of `pl_001`: 3 write requests of at most
-    // 100 URIs, 1 + 3 + 3 item pages and 2 metadata reads for each of those three scans.
+    // 100 URIs, 1 preflight snapshot, 3 item pages and 1 closing snapshot.
     let add = run(&db, &server, &["add", "Playlist pl_000", "--to", "Renamed"]).data();
     let plan_id = add["plan_id"].as_str().expect("plan id").to_owned();
     let digest = add["digest"].as_str().expect("digest").to_owned();
     let shown = run(&db, &server, &["plan", "show", &plan_id]).data();
     let estimate = &shown["request_estimate"];
-    assert_eq!(estimate["spotify_requests"], 16);
+    assert_eq!(estimate["spotify_requests"], 8);
     assert_eq!(
         estimate["quota_24h"]["write"],
         json!({"needed": 3, "used_24h": 1, "cap": 300, "left": 299})
     );
-    assert_eq!(estimate["quota_24h"]["read"]["needed"], 13);
-    assert_eq!(estimate["quota_24h"]["total"]["needed"], 16);
+    assert_eq!(estimate["quota_24h"]["read"]["needed"], 5);
+    assert_eq!(estimate["quota_24h"]["total"]["needed"], 8);
     assert_eq!(estimate["window_budget"], "100000 requests per 30 s");
     assert_eq!(estimate["fits_now"], true);
     assert_eq!(estimate["days_needed"], 1);

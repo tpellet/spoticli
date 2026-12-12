@@ -1829,6 +1829,126 @@ async fn auth_login_by_callback_or_paste_rejects_forged_state_and_refreshes_duri
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rename_then_dedupe_uses_the_refreshed_snapshot_without_sync() {
+    let pl = MockPlaylist::generic(
+        "dups",
+        "Original",
+        "",
+        "me",
+        "old",
+        ["a", "b", "a"]
+            .map(|id| format!("spotify:track:{id}"))
+            .to_vec(),
+    );
+    let server = spawn_mock_server(MockState::with_playlists(vec![pl])).await;
+    let db = unique_test_db("rename_dedupe");
+    let call = |args: &[&str]| {
+        let result = run_cli(&db, &server.base_url, args);
+        assert_success(&result);
+        parse_stdout(&result)
+    };
+    call(&["sync"]);
+    let mirrored = || {
+        Store::open(&db)
+            .unwrap()
+            .resolve_playlist("p:dups")
+            .unwrap()
+    };
+    apply_plan(
+        &db,
+        &server.base_url,
+        &call(&["rename", "Original", "After"]),
+    );
+    let renamed = server.state.lock().unwrap().playlists["dups"]
+        .snapshot_id
+        .clone();
+    assert_ne!(renamed, "old");
+    assert_eq!(mirrored().snapshot_id.as_ref(), Some(&renamed));
+    let plan = call(&["dedupe", "After", "--by", "uri", "--keep", "first"]);
+    assert_eq!(plan["data"]["steps"][0]["expected_snapshot"], renamed);
+    apply_plan(&db, &server.base_url, &plan);
+    let state = server.state.lock().unwrap();
+    let remote = &state.playlists["dups"];
+    assert_eq!(remote.uris, ["spotify:track:a", "spotify:track:b"]);
+    assert_ne!(remote.snapshot_id, renamed);
+    assert_eq!(mirrored().snapshot_id.as_ref(), Some(&remote.snapshot_id));
+    assert_eq!(mirrored().item_count, Some(2));
+    assert_eq!(state.count_requests("GET", "/v1/me/playlists"), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn keep_unplayable_import_preserves_create_and_add_wire_order() {
+    let mut grey = track_entry("grey", 1);
+    grey["item"]["is_playable"] = json!(false);
+    let server = spawn_mock_server(MockState::with_playlists(vec![
+        MockPlaylist::fixed(
+            "src",
+            "Source",
+            "",
+            "me",
+            "src0",
+            vec![track_entry("one", 0), grey, track_entry("two", 2)],
+            false,
+        ),
+        MockPlaylist::generic("dest", "Destination", "", "me", "dst0", vec![]),
+    ]))
+    .await;
+    let db = unique_test_db("keep_grey");
+    let call = |args: &[&str]| {
+        let result = run_cli(&db, &server.base_url, args);
+        assert_success(&result);
+        parse_stdout(&result)
+    };
+    call(&["sync"]);
+    let file = db.with_extension("txt");
+    std::fs::write(
+        &file,
+        concat!(
+            "spotify:track:two\nspotify:track:grey # unavailable\n",
+            "spotify:track:one\nspotify:track:grey\nspotify:track:absent\n",
+        ),
+    )
+    .unwrap();
+    let mut args = vec![
+        "set",
+        "import",
+        file.to_str().unwrap(),
+        "--save-as",
+        "s:archive",
+    ];
+    assert_eq!(call(&args)["data"]["accepted"], 2);
+    args.push("--keep-unplayable");
+    let report = call(&args);
+    assert_eq!(report["data"]["accepted"], 3);
+    assert_eq!(report["data"]["unplayable"], json!(["spotify:track:grey"]));
+    assert_eq!(report["data"]["duplicates"], json!(["spotify:track:grey"]));
+    assert_eq!(report["data"]["absent"], json!(["spotify:track:absent"]));
+    assert_eq!(
+        call(&["items", "s:archive", "--all"])["data"][1]["playable"],
+        false
+    );
+    for plan in [
+        call(&["create", "Archive", "--from", "s:archive"]),
+        call(&["add", "s:archive", "--to", "Destination"]),
+    ] {
+        apply_plan(&db, &server.base_url, &plan);
+    }
+    let state = server.state.lock().unwrap();
+    let bodies: Vec<_> = state
+        .requests
+        .iter()
+        .filter(|r| r.method == "POST" && r.target.ends_with("/items"))
+        .map(|r| serde_json::from_str::<Value>(&r.body).unwrap()["uris"].clone())
+        .collect();
+    let expected = json!([
+        "spotify:track:two",
+        "spotify:track:grey",
+        "spotify:track:one"
+    ]);
+    assert_eq!(bodies, [expected.clone(), expected]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn live_surgery_create_add_move_rename_and_undo_keep_mirror_fresh() {
     let state = MockState::with_playlists(vec![
         MockPlaylist::generic(

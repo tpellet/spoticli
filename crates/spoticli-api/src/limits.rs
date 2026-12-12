@@ -107,14 +107,14 @@ upstream_limits! {
     SPOTIFY_DAILY_CAP_CATALOG: u64 = 300, "spotify", Chosen,
         "Catalog items (artists by ID) per rolling 24 h; a multi-ID request costs one unit per item. Margin: half of the 601 lookups that ended in the 24 h block.",
         "https://developer.spotify.com/personal/documentation/web-api/concepts/rate-limits-personal";
-    SPOTIFY_DAILY_CAP_READ: u64 = 800, "spotify", Chosen,
-        "Library and playlist read requests per rolling 24 h. Margin: below the 865 read requests that passed on 2026-12-09.",
+    SPOTIFY_DAILY_CAP_READ: u64 = 600, "spotify", Chosen,
+        "Library and playlist read requests per rolling 24 h. Kept at the total cap: on 2026-12-12 the quota block came after 622 reads and 184 writes.",
         "https://developer.spotify.com/personal/documentation/web-api/concepts/rate-limits-personal";
     SPOTIFY_DAILY_CAP_WRITE: u64 = 300, "spotify", Chosen,
         "Write requests (POST, PUT, DELETE) per rolling 24 h. No evidence exists for writes; the cap fills the total cap next to the read cap.",
         "https://developer.spotify.com/personal/documentation/web-api/concepts/rate-limits-personal";
-    SPOTIFY_DAILY_CAP_TOTAL: u64 = 1_100, "spotify", Chosen,
-        "All Spotify quota units per rolling 24 h. Margin: 75% of the 1,466 requests that preceded the 24 h block.",
+    SPOTIFY_DAILY_CAP_TOTAL: u64 = 600, "spotify", Chosen,
+        "All Spotify quota units per rolling 24 h. Margin: 75% of the 806 requests (18 minutes, no other traffic in the previous 24 h) after which Spotify answered QUOTA_EXCEEDED on 2026-12-12, with a Retry-After ending 24 h after the first of them.",
         "https://developer.spotify.com/personal/documentation/web-api/concepts/rate-limits-personal";
     GENRE_PROBE_BATCH: usize = 20, "spotify", Chosen,
         "Artists `enrich` fetches before it decides that Spotify serves no genres. All 601 artists fetched on 2026-12-09 had none.",

@@ -152,7 +152,7 @@ const SPOTIFY: &str = "Spotify";
 const RECCOBEATS: &str = "ReccoBeats";
 const SPOTIFY_BUDGET_ENV: &str = "SPOTICLI_SPOTIFY_BUDGET";
 const RECCOBEATS_BUDGET_ENV: &str = "SPOTICLI_RECCOBEATS_BUDGET";
-/// Overrides the rolling-24 h caps, such as `catalog=300,read=800,write=300,total=1100`
+/// Overrides the rolling-24 h caps, such as `catalog=300,read=600,write=300,total=600`
 /// (any subset).
 const DAILY_CAPS_ENV: &str = "SPOTICLI_SPOTIFY_DAILY_CAPS";
 /// Upstream name inside the quota ledger keys (`quota.spotify.<bucket>.<hour>`).
@@ -578,6 +578,9 @@ pub enum SetCmd {
         save_as: String,
         #[arg(long)]
         provenance: Option<String>,
+        /// Keep known unplayable tracks in their original positions for archiving
+        #[arg(long)]
+        keep_unplayable: bool,
     },
 }
 
@@ -1629,18 +1632,23 @@ fn daily_quota_state(store: &Store) -> Result<serde_json::Value> {
 
 /// Requests `plan` needs: every step that `is_done` does not skip, the readbacks that verify
 /// it, and the mirror refresh after the run. Playlist lengths come from the mirror, so the
-/// numbers are exact when the mirror is current. Also returns the playlists the plan would
-/// grow past [`PLAYLIST_MAX_ITEMS`].
+/// estimates assume a current mirror, stable reads and snapshots in write replies.
+/// Also returns the playlists the plan would grow past [`PLAYLIST_MAX_ITEMS`].
 fn plan_request_need(
     plan: &CompiledPlan,
     playlists: &[PlaylistRecord],
     is_done: impl Fn(usize) -> bool,
 ) -> (RequestNeed, Vec<(String, usize)>) {
-    // Each transactional read brackets paging with two snapshot metadata reads.
+    // Each transactional read brackets paging with two snapshot metadata reads; a
+    // standalone add can reuse the preflight view and POST snapshot instead (see below).
     // Any retry due to concurrent edits is counted by the live quota ledger.
     let item_pages = |items: usize| 2 + pages(items, PLAYLIST_ITEMS_READ_LIMIT) as u64;
     let write_batches = |items: usize, per_request: usize| items.div_ceil(per_request) as u64;
     let listing_pages = pages(playlists.len(), PLAYLISTS_PAGE_LIMIT) as u64;
+    let standalone_append = matches!(
+        plan.steps.as_slice(),
+        [PlanStep::AppendItemsToPlaylist { .. }]
+    );
     let mut lens: BTreeMap<&str, usize> = playlists
         .iter()
         .map(|p| (p.id.as_str(), p.item_count.unwrap_or(0)))
@@ -1692,12 +1700,23 @@ fn plan_request_need(
                 playlist_id,
                 base_len,
                 uris,
+                expected_snapshot,
                 ..
             } => {
                 let after = base_len + uris.len();
+                let reads = if standalone_append {
+                    let preflight = if expected_snapshot.is_some() {
+                        1
+                    } else {
+                        item_pages(*base_len)
+                    };
+                    preflight + 1 + pages(after, PLAYLIST_ITEMS_READ_LIMIT) as u64
+                } else {
+                    item_pages(*base_len) + item_pages(after)
+                };
                 (
                     playlist_id.as_str(),
-                    item_pages(*base_len) + item_pages(after),
+                    reads,
                     write_batches(uris.len(), PLAYLIST_ITEMS_WRITE_LIMIT),
                     after,
                 )
@@ -1737,7 +1756,11 @@ fn plan_request_need(
                     len,
                 )
             }
-            PlanStep::UpdatePlaylistDetails { .. } | PlanStep::UnsaveAlbums { .. } => {
+            PlanStep::UpdatePlaylistDetails { playlist_id, .. } => {
+                let len = lens.get(playlist_id.as_str()).copied().unwrap_or(0);
+                (playlist_id.as_str(), 0, 1, len)
+            }
+            PlanStep::UnsaveAlbums { .. } => {
                 need.write += 1;
                 continue;
             }
@@ -1781,11 +1804,13 @@ fn plan_request_need(
         }
     }
     need.read += write_batches(home_albums.len(), LIBRARY_URIS_BATCH_LIMIT);
-    // The mirror refresh after the run reads every playlist the plan changed once.
+    // A standalone append already has the verified final pages.
     let mut oversize = Vec::new();
     for playlist in mutated {
         let len = lens.get(playlist).copied().unwrap_or(0);
-        need.read += item_pages(len);
+        if !standalone_append {
+            need.read += item_pages(len);
+        }
         if len > PLAYLIST_MAX_ITEMS {
             oversize.push((playlist.to_owned(), len));
         }
@@ -1899,14 +1924,49 @@ fn block_on_async<F: std::future::Future>(fut: F) -> Result<F::Output> {
 struct SpotifyRemotePort {
     client: SpotifyClient,
     user_id: Option<String>,
+    append: Option<AppendReadback>,
+}
+
+/// Scoped to one standalone add. No other step can invalidate the final pages.
+struct AppendReadback {
+    playlist_id: String,
+    base: Option<(String, Vec<Option<String>>)>,
+    written_snapshot: Option<String>,
+    pages: Option<RemotePlaylistItemsOutcome>,
 }
 
 impl SpotifyRemotePort {
-    fn new(session: auth::LiveSession) -> Self {
-        Self {
+    fn new(session: auth::LiveSession, store: &Store, plan: &CompiledPlan) -> Result<Self> {
+        let append = if let [
+            PlanStep::AppendItemsToPlaylist {
+                playlist_id,
+                expected_snapshot,
+                base_len,
+                ..
+            },
+        ] = plan.steps.as_slice()
+        {
+            let base = match expected_snapshot {
+                Some(id) => store
+                    .slots_at_snapshot(playlist_id, id)?
+                    .filter(|slots| slots.len() == *base_len)
+                    .map(|slots| (id.clone(), slots)),
+                None => None,
+            };
+            Some(AppendReadback {
+                playlist_id: playlist_id.clone(),
+                base,
+                written_snapshot: None,
+                pages: None,
+            })
+        } else {
+            None
+        };
+        Ok(Self {
             client: session.client,
             user_id: session.user_id,
-        }
+            append,
+        })
     }
 }
 
@@ -1958,22 +2018,57 @@ impl RemotePort for SpotifyRemotePort {
         &mut self,
         playlist_id: &str,
     ) -> Result<(Option<String>, Vec<Option<String>>)> {
-        match self.client.fetch_playlist_state(playlist_id).await? {
+        let mut append = self
+            .append
+            .as_mut()
+            .filter(|a| a.playlist_id == playlist_id);
+        let opening = if let Some(state) = append.as_mut() {
+            if let Some((id, slots)) = state.base.take() {
+                let current = self.client.playlist_snapshot(playlist_id).await?;
+                if current == id {
+                    return Ok((Some(current), slots));
+                }
+                Some(current)
+            } else {
+                state.written_snapshot.take()
+            }
+        } else {
+            None
+        };
+        let outcome = self
+            .client
+            .fetch_playlist_state_since(playlist_id, opening)
+            .await?;
+        match &outcome {
             RemotePlaylistItemsOutcome::Restricted => Err(SpotiError::new(
                 ErrorCode::ERestrictedSource,
                 format!("playlist `{playlist_id}` is restricted (HTTP 403)"),
             )),
             RemotePlaylistItemsOutcome::Hydrated { snapshot_id, items } => {
-                let slots = items.into_iter().map(|i| i.uri).collect();
-                Ok((snapshot_id, slots))
+                let snapshot = snapshot_id.clone();
+                let slots = items.iter().map(|i| i.uri.clone()).collect();
+                if let Some(state) = append {
+                    state.pages = Some(outcome);
+                }
+                Ok((snapshot, slots))
             }
         }
     }
 
     async fn append_uris(&mut self, playlist_id: &str, uris: &[String]) -> Result<Option<String>> {
-        self.client
+        let snapshot = self
+            .client
             .add_playlist_items(playlist_id, uris, None)
-            .await
+            .await?;
+        if let Some(state) = self
+            .append
+            .as_mut()
+            .filter(|a| a.playlist_id == playlist_id)
+        {
+            state.pages = None;
+            state.written_snapshot.clone_from(&snapshot);
+        }
+        Ok(snapshot)
     }
 
     async fn library_contains(&mut self, uris: &[String]) -> Result<Vec<bool>> {
@@ -2096,13 +2191,29 @@ struct LocalDetailUpdate {
     public: Option<bool>,
 }
 
+/// Keep the HTTP pool and its budget on one runtime through the last refresh.
+fn execute_and_refresh(
+    store: &mut Store,
+    port: &mut SpotifyRemotePort,
+    plan: &CompiledPlan,
+    run: &mut RunRecord,
+    confirmed: &[bool],
+    warnings: &mut Vec<String>,
+) -> Result<()> {
+    block_on_async(async {
+        let result = execute_or_resume_plan(run, plan, port).await;
+        persist_run(store, run)?;
+        refresh_mirror_after_run(store, port, plan, run, confirmed, warnings).await?;
+        result.map_err(|err| err.with_fix(format!("spoticli run resume {}", run.run_id)))
+    })?
+}
+
 /// Refreshes local mirror rows affected by confirmed steps in `run`.
 /// Local `SQLite` updates are applied directly; remote item re-fetches are best-effort so a
 /// transient HTTP error after an already-completed mutation emits a warning rather than failing.
 async fn refresh_mirror_after_run(
     store: &mut Store,
-    client: &SpotifyClient,
-    my_user: Option<&str>,
+    port: &mut SpotifyRemotePort,
     plan: &CompiledPlan,
     run: &RunRecord,
     previously_confirmed: &[bool],
@@ -2127,16 +2238,8 @@ async fn refresh_mirror_after_run(
         if !matches!(run.step_states.get(idx), Some(StepState::Confirmed { .. })) {
             continue;
         }
-        // Replaying an old confirmation can erase a newer like or an album undo in the mirror.
-        if previously_confirmed.get(idx) == Some(&true)
-            && matches!(
-                step,
-                PlanStep::UnlikeTracks { .. }
-                    | PlanStep::SaveAlbums { .. }
-                    | PlanStep::UnsaveAlbums { .. }
-                    | PlanStep::SaveToLiked { .. }
-            )
-        {
+        // Do not replay an old confirmation over more recent mirror changes on resume.
+        if previously_confirmed.get(idx) == Some(&true) {
             continue;
         }
         match step {
@@ -2164,6 +2267,9 @@ async fn refresh_mirror_after_run(
                     .get(playlist_id)
                     .cloned()
                     .unwrap_or_else(|| playlist_id.clone());
+                // Even metadata writes can change the snapshot. Read the corresponding
+                // slots too so a concurrent edit cannot be attributed to the old view.
+                mark_mutated(pid.clone());
                 detail_updates.push(LocalDetailUpdate {
                     playlist_id: pid,
                     name: name.clone(),
@@ -2205,7 +2311,7 @@ async fn refresh_mirror_after_run(
     if !created_playlists.is_empty() {
         let existing_ids: HashSet<String> =
             store.list_playlists()?.into_iter().map(|p| p.id).collect();
-        let mut resolved_user: Option<String> = my_user.map(str::to_owned);
+        let mut resolved_user = port.user_id.clone();
         for (pid, name) in created_playlists {
             if unfollowed_ids.contains(&pid) || existing_ids.contains(&pid) {
                 continue;
@@ -2213,7 +2319,8 @@ async fn refresh_mirror_after_run(
             let owner_id = if let Some(ref user) = resolved_user {
                 user.clone()
             } else {
-                let fetched = client
+                let fetched = port
+                    .client
                     .current_user()
                     .await
                     .map_or_else(|_| "me".to_owned(), |u| u.id);
@@ -2254,43 +2361,41 @@ async fn refresh_mirror_after_run(
         if unfollowed_ids.contains(&pid) {
             continue;
         }
-        match client.fetch_playlist_state(&pid).await {
+        let verified = port
+            .append
+            .as_mut()
+            .filter(|a| a.playlist_id == pid)
+            .and_then(|a| a.pages.take());
+        let result = match verified {
+            Some(view) => Ok(view),
+            None => port.client.fetch_playlist_state(&pid).await,
+        };
+        let failure = match result {
             Ok(RemotePlaylistItemsOutcome::Hydrated { snapshot_id, items }) => {
                 let links = artist_links(&items);
                 let releases = track_releases(&items);
                 let ingest: Vec<IngestItem> = items.into_iter().map(remote_to_ingest).collect();
-                if let Err(err) = store.ingest_playlist_view(
-                    &pid,
-                    snapshot_id.as_deref(),
-                    Coverage::Complete,
-                    &observed_at,
-                    &ingest,
-                ) {
-                    warnings.push(format!(
-                        "mirror refresh failed for `{pid}` ({}); run `spoticli sync`",
-                        err.message
-                    ));
-                } else if let Err(err) = store
-                    .record_releases(&releases)
+                store
+                    .ingest_playlist_view(
+                        &pid,
+                        snapshot_id.as_deref(),
+                        Coverage::Complete,
+                        &observed_at,
+                        &ingest,
+                    )
+                    .and_then(|_| store.record_releases(&releases))
                     .and_then(|()| store.record_track_artists(&links))
-                {
-                    warnings.push(format!(
-                        "mirror metadata refresh failed for `{pid}` ({}); run `spoticli sync`",
-                        err.message
-                    ));
-                }
+                    .err()
+                    .map(|err| err.message)
             }
-            Ok(RemotePlaylistItemsOutcome::Restricted) => {
-                warnings.push(format!(
-                    "mirror refresh skipped for restricted playlist `{pid}`; run `spoticli sync`"
-                ));
-            }
-            Err(err) => {
-                warnings.push(format!(
-                    "mirror refresh failed for `{pid}` ({}); run `spoticli sync`",
-                    err.message
-                ));
-            }
+            Ok(RemotePlaylistItemsOutcome::Restricted) => Some("restricted playlist".to_owned()),
+            Err(err) => Some(err.message),
+        };
+        if let Some(reason) = failure {
+            store.mark_playlist_stale(&pid)?;
+            warnings.push(format!(
+                "W_MIRROR_STALE mirror refresh failed for `{pid}` ({reason}), run `spoticli sync`"
+            ));
         }
     }
 
@@ -3494,6 +3599,7 @@ fn execute_command(cli: &Cli, format: OutputFormat, warnings: &[String]) -> Resu
                     file,
                     save_as,
                     provenance,
+                    keep_unplayable,
                 },
         } => {
             let name = save_as.strip_prefix("s:").ok_or_else(|| {
@@ -3502,7 +3608,7 @@ fn execute_command(cli: &Cli, format: OutputFormat, warnings: &[String]) -> Resu
             let raw = read_input_file(file)?;
             let mut store = open_store(cli)?;
             let source = provenance.as_deref().unwrap_or("URI manifest");
-            let report = store.import_set(name, &raw, source, &utc_now_iso())?;
+            let report = store.import_set(name, &raw, source, &utc_now_iso(), *keep_unplayable)?;
             let mut meta = simple_meta("set.imported", started);
             meta.set = Some(save_as.clone());
             meta.selected = Some(report.accepted);
@@ -3513,6 +3619,7 @@ fn execute_command(cli: &Cli, format: OutputFormat, warnings: &[String]) -> Resu
                         "set": save_as, "provenance": source, "accepted": report.accepted,
                         "duplicates": report.duplicates, "absent": report.absent,
                         "unplayable": report.unplayable,
+                        "keep_unplayable": keep_unplayable,
                     }),
                     warnings: warnings.to_vec(),
                     next_steps: Vec::new(),
@@ -3801,16 +3908,6 @@ fn execute_command(cli: &Cli, format: OutputFormat, warnings: &[String]) -> Resu
         Command::Add { source, to, full } => {
             let mut store = open_store(cli)?;
             let target = store.resolve_playlist(to)?;
-            if target.coverage == Coverage::Unobserved {
-                return Err(SpotiError::new(
-                    ErrorCode::EStale,
-                    format!(
-                        "`{}` ({}) was never fully mirrored, so items cannot be safely appended",
-                        target.short_ref, target.name
-                    ),
-                )
-                .with_fix("spoticli sync"));
-            }
             let target_occs = store.load_playlist_occurrences(&target)?;
             let (_, _, src_rows) = store.load_source_occurrences(source)?;
             let plan = store.compile_and_save_plan(&utc_now_iso(), |plan_id| {
@@ -3849,27 +3946,7 @@ fn execute_command(cli: &Cli, format: OutputFormat, warnings: &[String]) -> Resu
         } => {
             let mut store = open_store(cli)?;
             let src_pl = store.resolve_playlist(from)?;
-            if src_pl.coverage == Coverage::Unobserved {
-                return Err(SpotiError::new(
-                    ErrorCode::EStale,
-                    format!(
-                        "`{}` ({}) was never fully mirrored, so items cannot be moved",
-                        src_pl.short_ref, src_pl.name
-                    ),
-                )
-                .with_fix("spoticli sync"));
-            }
             let dst_pl = store.resolve_playlist(to)?;
-            if dst_pl.coverage == Coverage::Unobserved {
-                return Err(SpotiError::new(
-                    ErrorCode::EStale,
-                    format!(
-                        "`{}` ({}) was never fully mirrored, so items cannot be moved into it",
-                        dst_pl.short_ref, dst_pl.name
-                    ),
-                )
-                .with_fix("spoticli sync"));
-            }
             let src_occs = store.load_playlist_occurrences(&src_pl)?;
             let dst_occs = store.load_playlist_occurrences(&dst_pl)?;
             let move_set: HashSet<String> = occurrences.iter().cloned().collect();
@@ -4170,16 +4247,6 @@ fn execute_command(cli: &Cli, format: OutputFormat, warnings: &[String]) -> Resu
             let mut targets = Vec::with_capacity(playlists.len());
             for raw in playlists {
                 let pl = store.resolve_playlist(raw)?;
-                if pl.coverage == Coverage::Unobserved {
-                    return Err(SpotiError::new(
-                        ErrorCode::EStale,
-                        format!(
-                            "`{}` ({}) was never fully mirrored, so its tracks cannot be checked",
-                            pl.short_ref, pl.name
-                        ),
-                    )
-                    .with_fix("spoticli sync"));
-                }
                 let occs = if pl.coverage == Coverage::Restricted {
                     extra_warnings.push(format!(
                         "restricted playlist `{}` ({}) items could not be inspected before unfollow",
@@ -4273,7 +4340,7 @@ fn execute_command(cli: &Cli, format: OutputFormat, warnings: &[String]) -> Resu
                         SpotiError::new(ErrorCode::EInternal, format!("corrupt plan json: {err}"))
                     })?;
                     verify_expected_digest(&plan, expect.as_deref().unwrap_or(&plan.digest))?;
-                    check_library_steps(&store, &plan, |_| false)?;
+                    check_plan_inputs(&store, &plan, None)?;
                     let env = ResponseEnvelope {
                         meta: simple_meta("plan.check", started),
                         data: serde_json::json!({
@@ -4293,7 +4360,7 @@ fn execute_command(cli: &Cli, format: OutputFormat, warnings: &[String]) -> Resu
                         SpotiError::new(ErrorCode::EInternal, format!("corrupt plan json: {err}"))
                     })?;
                     verify_expected_digest(&plan, expect)?;
-                    check_library_steps(&store, &plan, |_| false)?;
+                    check_plan_inputs(&store, &plan, None)?;
 
                     // Before the first request: what the plan costs, against the window
                     // budget and the daily caps. A plan that fits after a wait is refused
@@ -4305,27 +4372,19 @@ fn execute_command(cli: &Cli, format: OutputFormat, warnings: &[String]) -> Resu
                         eprintln!("spoticli plan apply: {}", estimate.summary());
                     }
 
-                    let mut port = SpotifyRemotePort::new(live_session(cli, &store)?);
+                    let mut port =
+                        SpotifyRemotePort::new(live_session(cli, &store)?, &store, &plan)?;
                     let run_id = next_run_id(&store)?;
                     let mut run = RunRecord::new(run_id.clone(), &plan);
 
-                    let exec_res =
-                        block_on_async(execute_or_resume_plan(&mut run, &plan, &mut port))?;
-                    persist_run(&store, &run)?;
-                    let my_user = port.user_id.clone();
-                    block_on_async(refresh_mirror_after_run(
+                    execute_and_refresh(
                         &mut store,
-                        &port.client,
-                        my_user.as_deref(),
+                        &mut port,
                         &plan,
-                        &run,
+                        &mut run,
                         &[],
                         &mut out_warnings,
-                    ))??;
-
-                    if let Err(err) = exec_res {
-                        return Err(err.with_fix(format!("spoticli run resume {run_id}")));
-                    }
+                    )?;
 
                     let env = ResponseEnvelope {
                         meta: simple_meta("plan.applied", started),
@@ -4396,9 +4455,7 @@ fn execute_command(cli: &Cli, format: OutputFormat, warnings: &[String]) -> Resu
                         .map(|state| matches!(state, StepState::Confirmed { .. }))
                         .collect();
                     verify_expected_digest(&plan, &run.plan_digest)?;
-                    check_library_steps(&store, &plan, |idx| {
-                        confirmed.get(idx).copied().unwrap_or(false)
-                    })?;
+                    check_plan_inputs(&store, &plan, Some(&run))?;
                     let estimate = plan_estimate(
                         &store,
                         &plan,
@@ -4410,24 +4467,17 @@ fn execute_command(cli: &Cli, format: OutputFormat, warnings: &[String]) -> Resu
                         eprintln!("spoticli run resume: {}", estimate.summary());
                     }
 
-                    let mut port = SpotifyRemotePort::new(live_session(cli, &store)?);
+                    let mut port =
+                        SpotifyRemotePort::new(live_session(cli, &store)?, &store, &plan)?;
 
-                    let exec_res =
-                        block_on_async(execute_or_resume_plan(&mut run, &plan, &mut port))?;
-                    persist_run(&store, &run)?;
-                    let my_user = port.user_id.clone();
-                    block_on_async(refresh_mirror_after_run(
+                    execute_and_refresh(
                         &mut store,
-                        &port.client,
-                        my_user.as_deref(),
+                        &mut port,
                         &plan,
-                        &run,
+                        &mut run,
                         &confirmed,
                         &mut out_warnings,
-                    ))??;
-                    if let Err(err) = exec_res {
-                        return Err(err.with_fix(format!("spoticli run resume {run_id}")));
-                    }
+                    )?;
 
                     let env = ResponseEnvelope {
                         meta: simple_meta("run.resumed", started),
@@ -4451,6 +4501,11 @@ fn execute_command(cli: &Cli, format: OutputFormat, warnings: &[String]) -> Resu
                             )
                         })?;
 
+                    for (step, state) in orig_plan.steps.iter().zip(&run.step_states) {
+                        if matches!(state, StepState::Confirmed { .. }) {
+                            check_step_playlist(&store, step, Some(&run))?;
+                        }
+                    }
                     let undo_plan = store.compile_and_save_plan(&utc_now_iso(), |undo_id| {
                         encode_compiled_plan(compile_undo_plan(undo_id, &run, &orig_plan)?)
                     })?;
@@ -4493,17 +4548,33 @@ fn simple_meta(kind: &str, started: Instant) -> EnvelopeMeta {
     }
 }
 
-fn check_library_steps(
-    store: &Store,
-    plan: &CompiledPlan,
-    done: impl Fn(usize) -> bool,
-) -> Result<()> {
+fn check_step_playlist(store: &Store, step: &PlanStep, run: Option<&RunRecord>) -> Result<()> {
+    let id = match step {
+        PlanStep::AppendItemsToPlaylist { playlist_id, .. }
+        | PlanStep::UpdatePlaylistDetails { playlist_id, .. }
+        | PlanStep::DeleteUriFromPlaylist { playlist_id, .. }
+        | PlanStep::ReinsertSurvivedDuplicates { playlist_id, .. }
+        | PlanStep::LisRangeReorder { playlist_id, .. }
+        | PlanStep::UnfollowPlaylist { playlist_id, .. }
+        | PlanStep::FollowPlaylist { playlist_id, .. } => playlist_id,
+        PlanStep::AddItemsAndVerify { target, .. } => target,
+        PlanStep::CreatePrivatePlaylist { temp_ref, .. } => temp_ref,
+        _ => return Ok(()),
+    };
+    store.ensure_playlist_observed(run.and_then(|r| r.resolved_refs.get(id)).unwrap_or(id))
+}
+
+fn check_plan_inputs(store: &Store, plan: &CompiledPlan, run: Option<&RunRecord>) -> Result<()> {
     spoticli_tx::check_home_retirements(plan)?;
     let mut current = None;
     for (idx, step) in plan.steps.iter().enumerate() {
-        if done(idx) {
+        if matches!(
+            run.and_then(|r| r.step_states.get(idx)),
+            Some(StepState::Confirmed { .. })
+        ) {
             continue;
         }
+        check_step_playlist(store, step, run)?;
         match step {
             PlanStep::UnsaveAlbums { uris } => {
                 for uri in uris {
@@ -5143,17 +5214,17 @@ mod tests {
         };
         let at = |now| QuotaUsage::load(&store, now).expect("load ledger");
 
-        // 250 writes in hour 0 (two counts into one counter), 50 writes and 700 reads in hour 5.
+        // 250 writes in hour 0 (two counts into one counter), 50 writes and 200 reads in hour 5.
         let t0 = 1_800_000_000 / HOUR * HOUR;
         add(write, t0, 200);
         add(write, t0, 50);
         add(write, t0 + 5 * HOUR, 50);
-        add(read, t0 + 5 * HOUR, 700);
+        add(read, t0 + 5 * HOUR, 200);
 
-        // Hour 6: the write cap of 300 is full.
+        // Hour 6: the write cap of 300 is full; the total cap of 600 has room for 100.
         let usage = at(t0 + 6 * HOUR);
         assert_eq!(usage.used(Some(QuotaBucket::Write)), 300);
-        assert_eq!(usage.used(None), 1_000);
+        assert_eq!(usage.used(None), 500);
         assert_eq!(
             usage.wait_secs(Some(QuotaBucket::Write), caps.write, 1),
             19 * HOUR,

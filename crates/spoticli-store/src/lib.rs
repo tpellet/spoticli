@@ -1277,6 +1277,39 @@ impl Store {
         Ok(records)
     }
 
+    /// Keep immutable views for saved selections and recovery, but detach a view
+    /// that predates a confirmed remote change. Normal sync will hydrate it again.
+    pub fn mark_playlist_stale(&self, id: &str) -> Result<()> {
+        self.conn
+            .execute(
+                "UPDATE playlists SET coverage='unobserved', latest_view_id=NULL,
+                 snapshot_id=NULL, item_count=NULL, last_added_at=NULL WHERE id=?1",
+                [id],
+            )
+            .map_err(database_error)?;
+        Ok(())
+    }
+
+    /// A persisted plan can outlive the view against which it was compiled.
+    pub fn ensure_playlist_observed(&self, id: &str) -> Result<()> {
+        let stale: bool = self
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM playlists WHERE id=?1 AND coverage='unobserved')",
+                [id],
+                |row| row.get(0),
+            )
+            .map_err(database_error)?;
+        if stale {
+            return Err(SpotiError::new(
+                ErrorCode::EStale,
+                format!("playlist `{id}` has no current mirror view, sync first"),
+            )
+            .with_fix("spoticli sync"));
+        }
+        Ok(())
+    }
+
     pub fn resolve_playlist(&self, raw_ref: &str) -> Result<PlaylistRecord> {
         let parsed: ParsedRef = parse_ref(raw_ref);
         let all = self.list_playlists()?;
@@ -1300,7 +1333,11 @@ impl Store {
         };
 
         match matches.len() {
-            1 => Ok(matches.into_iter().next().expect("single match")),
+            1 => {
+                let pl = matches.into_iter().next().expect("single match");
+                self.ensure_playlist_observed(&pl.id)?;
+                Ok(pl)
+            }
             0 => {
                 let mut scored: Vec<(usize, &PlaylistRecord)> = all
                     .iter()
@@ -1351,6 +1388,38 @@ impl Store {
                 .with_candidates(cands))
             }
         }
+    }
+
+    /// Reuse only the immutable view that was actually observed at the plan's snapshot.
+    /// During an interrupted sync the listing can be newer than the latest complete view.
+    pub fn slots_at_snapshot(
+        &self,
+        playlist_id: &str,
+        snapshot: &str,
+    ) -> Result<Option<Vec<Option<String>>>> {
+        let view: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT v.view_id FROM playlists p JOIN views v ON v.view_id=p.latest_view_id
+             WHERE p.id=?1 AND v.source_id=p.id AND p.snapshot_id=?2 AND v.snapshot_id=?2
+             AND p.coverage='complete' AND v.coverage='complete'",
+                params![playlist_id, snapshot],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(database_error)?;
+        let Some(view) = view else {
+            return Ok(None);
+        };
+        let mut stmt = self
+            .conn
+            .prepare("SELECT uri FROM occurrences WHERE view_id=?1 ORDER BY pos")
+            .map_err(database_error)?;
+        stmt.query_map([view], |r| r.get(0))
+            .map_err(database_error)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map(Some)
+            .map_err(database_error)
     }
 
     pub fn load_playlist_occurrences(&self, pl: &PlaylistRecord) -> Result<Vec<OccurrenceRow>> {
@@ -1719,6 +1788,7 @@ impl Store {
         manifest: &str,
         provenance: &str,
         created_at: &str,
+        keep_unplayable: bool,
     ) -> Result<ImportReport> {
         if name.is_empty() || name.chars().any(char::is_whitespace) {
             return Err(SpotiError::new(ErrorCode::EBadArg, "expected s:<name>"));
@@ -1760,8 +1830,13 @@ impl Store {
                 .map_err(database_error)?;
             match playable {
                 None => report.absent.push(uri.to_owned()),
-                Some(Some(false)) => report.unplayable.push(uri.to_owned()),
-                Some(_) => {
+                Some(playable) => {
+                    if playable == Some(false) {
+                        report.unplayable.push(uri.to_owned());
+                        if !keep_unplayable {
+                            continue;
+                        }
+                    }
                     tx.execute(
                         "INSERT INTO set_members(set_name,ord,occ_ref,track_id,uri,title,artist,album,year,kind)
                          SELECT ?1,?2,?3,id,uri,title,artist,album,year,'track' FROM tracks WHERE id=?4",

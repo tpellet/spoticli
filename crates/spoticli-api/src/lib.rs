@@ -1247,7 +1247,7 @@ impl SpotifyClient {
         Ok(playlists)
     }
 
-    async fn playlist_snapshot(&self, playlist_id: &str) -> Result<String> {
+    pub async fn playlist_snapshot(&self, playlist_id: &str) -> Result<String> {
         let url = format!(
             "{}/playlists/{}?fields=snapshot_id",
             self.base_url,
@@ -1275,10 +1275,23 @@ impl SpotifyClient {
         &self,
         playlist_id: &str,
     ) -> Result<RemotePlaylistItemsOutcome> {
+        self.fetch_playlist_state_since(playlist_id, None).await
+    }
+
+    /// A snapshot returned by the immediately preceding GET or POST can open the first
+    /// read bracket. A changed closing snapshot still forces a full guarded retry.
+    pub async fn fetch_playlist_state_since(
+        &self,
+        playlist_id: &str,
+        mut opening: Option<String>,
+    ) -> Result<RemotePlaylistItemsOutcome> {
         const MAX_RETRIES: usize = 3;
         let mut retries = 0;
         loop {
-            let before = self.playlist_snapshot(playlist_id).await?;
+            let before = match opening.take().filter(|id| !id.trim().is_empty()) {
+                Some(snapshot) => snapshot,
+                None => self.playlist_snapshot(playlist_id).await?,
+            };
             let RemotePlaylistItemsOutcome::Hydrated { items, .. } =
                 self.fetch_playlist_items(playlist_id).await?
             else {
@@ -2087,9 +2100,9 @@ mod tests {
     fn a_run_larger_than_the_window_budget_paces_itself_inside_its_estimate() {
         // 61: one request more than the window budget. 315: the write requests of the
         // planned library reorganization (198 Liked Songs removals, 7 album saves, 100
-        // renames, 10 adds). 1,100: a full day of the total daily cap in one run.
+        // renames, 10 adds). 600: a full day of the total daily cap in one run.
         let budget = RequestBudget::SPOTIFY;
-        for requests in [61_usize, 315, 1_100] {
+        for requests in [61_usize, 315, 600] {
             let starts = simulated_starts(budget, requests, |_| 0, None);
             assert!(
                 busiest_window(&starts, 30_000) <= 60,
