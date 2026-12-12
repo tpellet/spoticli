@@ -274,6 +274,10 @@ impl RemotePort for FakeSpotifyServer {
         std::future::ready(res)
     }
 
+    async fn library_contains(&mut self, uris: &[String]) -> Result<Vec<bool>> {
+        Ok(uris.iter().map(|u| self.liked.contains(u)).collect())
+    }
+
     fn save_liked(&mut self, uris: &[String]) -> impl std::future::Future<Output = Result<()>> {
         let res = (|| {
             if uris.len() > LIBRARY_URIS_BATCH_LIMIT {

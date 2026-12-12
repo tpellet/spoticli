@@ -322,6 +322,14 @@ fn handle_request(shared: &Arc<Mutex<MockState>>, request: &HttpRequest) -> Mock
         ("GET", path) if path.starts_with("/playlists/") && path.ends_with("/items") => {
             fetch_playlist_items(&mut state, path, query)
         }
+        ("GET", path) if path.starts_with("/playlists/") && query == "fields=snapshot_id" => {
+            match state.playlists.get(path.trim_start_matches("/playlists/")) {
+                Some(pl) => {
+                    MockReply::Response(MockResponse::ok(&json!({"snapshot_id":pl.snapshot_id})))
+                }
+                None => not_found("playlist not found"),
+            }
+        }
         ("POST", path) if path.starts_with("/playlists/") && path.ends_with("/items") => {
             append_playlist_items(&mut state, path, request)
         }
@@ -507,17 +515,16 @@ fn fetch_playlist_items(state: &mut MockState, path: &str, query: &str) -> MockR
     }
 
     let entries = playlist.entries();
-    let end = (offset + 50).min(entries.len());
+    let end = (offset + 100).min(entries.len());
     let page_items = if offset < entries.len() {
         entries[offset..end].to_vec()
     } else {
         Vec::new()
     };
     let next = (end < entries.len()).then(|| {
-        format!("http://127.0.0.1/mock/v1/playlists/{playlist_id}/items?limit=50&offset={end}")
+        format!("http://127.0.0.1/mock/v1/playlists/{playlist_id}/items?limit=100&offset={end}")
     });
     MockReply::Response(MockResponse::ok(&json!({
-        "snapshot_id": playlist.snapshot_id,
         "total": entries.len(),
         "next": next,
         "items": page_items
@@ -1104,7 +1111,7 @@ async fn live_sync_delta_restricted_retry_and_split_resume_are_wire_exact() {
         ),
     ]);
     let server = spawn_mock_server(state).await;
-    server.state.lock().expect("lock state").retry_once_offset = Some(50);
+    server.state.lock().expect("lock state").retry_once_offset = Some(100);
     let db = unique_test_db("sync_split");
 
     let started = Instant::now();

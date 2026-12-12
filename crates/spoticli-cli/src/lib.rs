@@ -14,7 +14,7 @@ use spoticli_api::{
     PLAYLISTS_PAGE_LIMIT, QuotaBucket, QuotaGate, RECCOBEATS_BASE_URL, RECCOBEATS_BATCH_LIMIT,
     RateBlock, RateBlockHook, RateBlockKind, ReccoBeatsClient, RemoteItem,
     RemotePlaylistItemsOutcome, RemotePlaylistMeta, RequestBudget, RetryPolicy,
-    SAVED_TRACKS_PAGE_LIMIT, SpotifyClient, parse_streaming_history_json,
+    SAVED_TRACKS_PAGE_LIMIT, SpotifyClient, history_statistics, parse_history_events,
 };
 use spoticli_core::{
     CandidateMatch, Coverage, EnvelopeMeta, ErrorCode, NextStep, OccurrenceRow, OutputFormat,
@@ -44,6 +44,7 @@ const KNOWN_TOP_SUBCOMMANDS: &[&str] = &[
     "show",
     "items",
     "select",
+    "set",
     "find",
     "pack",
     "audit",
@@ -57,6 +58,8 @@ const KNOWN_TOP_SUBCOMMANDS: &[&str] = &[
     "rm",
     "sort",
     "unfollow",
+    "unlike",
+    "save-album",
     "plan",
     "run",
     "history",
@@ -85,9 +88,37 @@ const READ_ONLY_SUBCOMMANDS: &[&str] = &[
 ];
 
 const MUTATING_COMMANDS_AND_ALIASES: &[&str] = &[
-    "sync", "enrich", "split", "dedupe", "dedup", "rm", "remove", "delete", "del", "sort", "plan",
-    "run", "history", "export", "auth", "unfollow", "new", "create", "add", "copy", "cp", "append",
-    "merge", "move", "mv", "rename", "edit", "replace",
+    "sync",
+    "enrich",
+    "split",
+    "dedupe",
+    "dedup",
+    "rm",
+    "remove",
+    "delete",
+    "del",
+    "sort",
+    "plan",
+    "run",
+    "history",
+    "export",
+    "auth",
+    "unfollow",
+    "new",
+    "create",
+    "add",
+    "copy",
+    "cp",
+    "append",
+    "merge",
+    "move",
+    "mv",
+    "rename",
+    "edit",
+    "replace",
+    "set",
+    "unlike",
+    "save-album",
 ];
 
 const ALL_ERROR_CODES: &[ErrorCode] = &[
@@ -238,6 +269,11 @@ pub enum Command {
         /// Persist ALL matching occurrences into a named set (`s:<name>`)
         #[arg(long)]
         save_as: Option<String>,
+    },
+    /// Manage named local selections
+    Set {
+        #[command(subcommand)]
+        sub: SetCmd,
     },
     /// Select occurrences with explicit separation of `--take` (membership) vs `--limit` (preview)
     Select {
@@ -428,6 +464,19 @@ pub enum Command {
         #[arg(long)]
         full: bool,
     },
+    /// Compile removal of liked tracks with an exact permanent home
+    Unlike {
+        /// Selection, playlist or `liked`
+        source: String,
+        /// Also include unplayable tracks with verified homes
+        #[arg(long)]
+        allow_unplayable: bool,
+    },
+    /// Compile a verified save of Spotify album URIs
+    SaveAlbum {
+        #[arg(required = true)]
+        uris: Vec<String>,
+    },
     /// Compile a Plan that unfollows playlists; tracks found nowhere else are guarded across
     /// the whole set (`run undo` re-follows them)
     Unfollow {
@@ -451,7 +500,7 @@ pub enum Command {
         #[command(subcommand)]
         sub: RunCmd,
     },
-    /// Import Spotify Extended Streaming History JSON files into the local mirror
+    /// Import Spotify Extended Streaming History and Account data JSON files together
     History {
         #[command(subcommand)]
         sub: HistoryCmd,
@@ -521,8 +570,20 @@ pub enum RunCmd {
 }
 
 #[derive(Debug, Subcommand)]
+pub enum SetCmd {
+    /// Import ordered Spotify track URIs, ignoring blank lines and # comments
+    Import {
+        file: PathBuf,
+        #[arg(long)]
+        save_as: String,
+        #[arg(long)]
+        provenance: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 pub enum HistoryCmd {
-    /// Parse `Streaming_History_Audio_*.json` files and record play/skip counts
+    /// Merge Extended Streaming History and Account Data JSON files in a single import
     Import {
         #[arg(required = true)]
         files: Vec<PathBuf>,
@@ -1575,7 +1636,9 @@ fn plan_request_need(
     playlists: &[PlaylistRecord],
     is_done: impl Fn(usize) -> bool,
 ) -> (RequestNeed, Vec<(String, usize)>) {
-    let item_pages = |items: usize| pages(items, PLAYLIST_ITEMS_READ_LIMIT) as u64;
+    // Each transactional read brackets paging with two snapshot metadata reads.
+    // Any retry due to concurrent edits is counted by the live quota ledger.
+    let item_pages = |items: usize| 2 + pages(items, PLAYLIST_ITEMS_READ_LIMIT) as u64;
     let write_batches = |items: usize, per_request: usize| items.div_ceil(per_request) as u64;
     let listing_pages = pages(playlists.len(), PLAYLISTS_PAGE_LIMIT) as u64;
     let mut lens: BTreeMap<&str, usize> = playlists
@@ -1584,6 +1647,8 @@ fn plan_request_need(
         .collect();
     let mut need = RequestNeed::default();
     let mut mutated: Vec<&str> = Vec::new();
+    let mut home_playlists = HashSet::new();
+    let mut home_albums = HashSet::new();
     // Consecutive follow or unfollow steps share one `/me/library` request per 40 URIs.
     let mut library_run: Option<(bool, usize)> = None;
 
@@ -1672,7 +1737,23 @@ fn plan_request_need(
                     len,
                 )
             }
-            PlanStep::UpdatePlaylistDetails { .. } => {
+            PlanStep::UpdatePlaylistDetails { .. } | PlanStep::UnsaveAlbums { .. } => {
+                need.write += 1;
+                continue;
+            }
+            PlanStep::UnlikeTracks { homes, .. } => {
+                need.write += 1;
+                for home in homes {
+                    if let Some(id) = home.strip_prefix("spotify:playlist:") {
+                        home_playlists.insert(id);
+                    } else {
+                        home_albums.insert(home);
+                    }
+                }
+                continue;
+            }
+            PlanStep::SaveAlbums { .. } => {
+                need.read += 2;
                 need.write += 1;
                 continue;
             }
@@ -1693,6 +1774,13 @@ fn plan_request_need(
         need.write += write_batches(count, LIBRARY_URIS_BATCH_LIMIT);
     }
 
+    if !home_playlists.is_empty() {
+        need.read += listing_pages;
+        for id in home_playlists {
+            need.read += item_pages(lens.get(id).copied().unwrap_or(0));
+        }
+    }
+    need.read += write_batches(home_albums.len(), LIBRARY_URIS_BATCH_LIMIT);
     // The mirror refresh after the run reads every playlist the plan changed once.
     let mut oversize = Vec::new();
     for playlist in mutated {
@@ -1831,7 +1919,7 @@ impl RemotePort for SpotifyRemotePort {
         let metas = self.client.list_user_playlists().await?;
         Ok(metas
             .into_iter()
-            .filter(|m| m.owner_id.eq_ignore_ascii_case(&user_id) || m.owner_id.is_empty())
+            .filter(|m| !user_id.is_empty() && m.owner_id == user_id)
             .map(|m| (m.id, m.name, m.description))
             .collect())
     }
@@ -1870,7 +1958,7 @@ impl RemotePort for SpotifyRemotePort {
         &mut self,
         playlist_id: &str,
     ) -> Result<(Option<String>, Vec<Option<String>>)> {
-        match self.client.fetch_playlist_items(playlist_id).await? {
+        match self.client.fetch_playlist_state(playlist_id).await? {
             RemotePlaylistItemsOutcome::Restricted => Err(SpotiError::new(
                 ErrorCode::ERestrictedSource,
                 format!("playlist `{playlist_id}` is restricted (HTTP 403)"),
@@ -1886,6 +1974,10 @@ impl RemotePort for SpotifyRemotePort {
         self.client
             .add_playlist_items(playlist_id, uris, None)
             .await
+    }
+
+    async fn library_contains(&mut self, uris: &[String]) -> Result<Vec<bool>> {
+        self.client.library_contains(uris).await
     }
 
     async fn save_liked(&mut self, uris: &[String]) -> Result<()> {
@@ -2013,6 +2105,7 @@ async fn refresh_mirror_after_run(
     my_user: Option<&str>,
     plan: &CompiledPlan,
     run: &RunRecord,
+    previously_confirmed: &[bool],
     warnings: &mut Vec<String>,
 ) -> Result<()> {
     forget_unfollowed(store, plan, run)?;
@@ -2034,7 +2127,22 @@ async fn refresh_mirror_after_run(
         if !matches!(run.step_states.get(idx), Some(StepState::Confirmed { .. })) {
             continue;
         }
+        // Replaying an old confirmation can erase a newer like or an album undo in the mirror.
+        if previously_confirmed.get(idx) == Some(&true)
+            && matches!(
+                step,
+                PlanStep::UnlikeTracks { .. }
+                    | PlanStep::SaveAlbums { .. }
+                    | PlanStep::UnsaveAlbums { .. }
+                    | PlanStep::SaveToLiked { .. }
+            )
+        {
+            continue;
+        }
         match step {
+            PlanStep::UnlikeTracks { uris, homes, .. } => store.record_unliked(uris, homes)?,
+            PlanStep::SaveAlbums { uris } => store.record_album_state(uris, true)?,
+            PlanStep::UnsaveAlbums { uris } => store.record_album_state(uris, false)?,
             PlanStep::SaveToLiked { uris, .. } => {
                 let _ = store.record_saved_liked_uris(uris, &observed_at)?;
             }
@@ -2146,9 +2254,10 @@ async fn refresh_mirror_after_run(
         if unfollowed_ids.contains(&pid) {
             continue;
         }
-        match client.fetch_playlist_items(&pid).await {
+        match client.fetch_playlist_state(&pid).await {
             Ok(RemotePlaylistItemsOutcome::Hydrated { snapshot_id, items }) => {
                 let links = artist_links(&items);
+                let releases = track_releases(&items);
                 let ingest: Vec<IngestItem> = items.into_iter().map(remote_to_ingest).collect();
                 if let Err(err) = store.ingest_playlist_view(
                     &pid,
@@ -2161,9 +2270,12 @@ async fn refresh_mirror_after_run(
                         "mirror refresh failed for `{pid}` ({}); run `spoticli sync`",
                         err.message
                     ));
-                } else if let Err(err) = store.record_track_artists(&links) {
+                } else if let Err(err) = store
+                    .record_releases(&releases)
+                    .and_then(|()| store.record_track_artists(&links))
+                {
                     warnings.push(format!(
-                        "mirror artist refresh failed for `{pid}` ({}); run `spoticli sync`",
+                        "mirror metadata refresh failed for `{pid}` ({}); run `spoticli sync`",
                         err.message
                     ));
                 }
@@ -2183,6 +2295,13 @@ async fn refresh_mirror_after_run(
     }
 
     Ok(())
+}
+
+fn track_releases(items: &[RemoteItem]) -> Vec<spoticli_core::model::TrackRelease> {
+    items
+        .iter()
+        .filter_map(|item| item.release.clone())
+        .collect()
 }
 
 /// `(track_id, artist_ids)` pairs for real tracks that carry artist IDs.
@@ -2236,6 +2355,100 @@ fn remote_to_ingest(item: RemoteItem) -> IngestItem {
     }
 }
 
+fn read_input_file(path: &Path) -> Result<String> {
+    std::fs::read_to_string(path).map_err(|err| {
+        SpotiError::new(
+            ErrorCode::EBadArg,
+            format!("read {}: {err}", path.display()),
+        )
+    })
+}
+
+fn import_history(store: &Store, files: &[PathBuf]) -> Result<serde_json::Value> {
+    let catalog = store.history_catalog()?;
+    let mut durations = BTreeMap::new();
+    let mut names = BTreeMap::new();
+    for track in &catalog {
+        durations.insert(track.uri.as_str(), track.duration_ms);
+        let primary = track.artist.split(", ").next().unwrap_or_default();
+        for artist in [track.artist.as_str(), primary] {
+            if artist.is_empty() || track.title.is_empty() {
+                continue;
+            }
+            let key = (artist.to_lowercase(), track.title.to_lowercase());
+            let entry = names.entry(key).or_insert(Some(&track.uri));
+            if *entry != Some(&track.uri) {
+                *entry = None;
+            }
+        }
+    }
+    let mut events = Vec::new();
+    let mut skipped = 0usize;
+    for file in files {
+        for mut event in parse_history_events(&read_input_file(file)?)? {
+            if event.spotify_track_uri.is_none()
+                && let (Some(artist), Some(title)) = (&event.artist, &event.title)
+            {
+                event.spotify_track_uri = names
+                    .get(&(artist.to_lowercase(), title.to_lowercase()))
+                    .copied()
+                    .flatten()
+                    .cloned();
+            }
+            let Some(duration) = event
+                .spotify_track_uri
+                .as_deref()
+                .and_then(|u| durations.get(u))
+            else {
+                skipped += 1;
+                continue;
+            };
+            if event.ms_played.is_none_or(|ms| ms < 0)
+                || event.ts.as_ref().is_none_or(|ts| ts.get(..16).is_none())
+            {
+                skipped += 1;
+                continue;
+            }
+            event.duration_ms = *duration;
+            events.push(event);
+        }
+    }
+    // Account exports have minute precision. Prefer the Extended event when both files cover it.
+    events.sort_by_key(|event| event.title.is_some());
+    let mut precise = HashSet::new();
+    let mut minutes = HashSet::new();
+    let before = events.len();
+    events.retain_mut(|e| {
+        let ts = e.ts.as_mut().expect("checked timestamp");
+        *ts = ts.replace(' ', "T");
+        let key = (
+            e.spotify_track_uri.clone(),
+            ts[..16].to_owned(),
+            e.ms_played,
+        );
+        if e.title.is_some() {
+            minutes.insert(key)
+        } else {
+            minutes.insert(key);
+            precise.insert((e.spotify_track_uri.clone(), ts.clone(), e.ms_played))
+        }
+    });
+    let matched = events.len();
+    let dates = events.iter().filter_map(|e| e.ts.as_deref()?.get(..10));
+    let first = dates.clone().min().map(str::to_owned);
+    let last = dates.max().map(str::to_owned);
+    let stats: Vec<_> = history_statistics(events)
+        .into_iter()
+        .map(|s| (s.track_id, s.plays, s.skip_rate))
+        .collect();
+    store.apply_history(&stats, &utc_now_iso())?;
+    Ok(serde_json::json!({
+        "files_processed":files.len(), "track_stats_applied":stats.len(),
+        "matched_events":matched, "skipped_events":skipped,
+        "duplicate_events":before - matched, "first_date":first, "last_date":last
+    }))
+}
+
 fn execute_command(cli: &Cli, format: OutputFormat, warnings: &[String]) -> Result<String> {
     let started = Instant::now();
     let Some(cmd) = &cli.command else {
@@ -2278,6 +2491,12 @@ fn execute_command(cli: &Cli, format: OutputFormat, warnings: &[String]) -> Resu
                 "features": [
                     "sqlite_wal_fts5_mirror",
                     "snapshot_id_delta_sync",
+                    "ordered_set_import",
+                    "guarded_unlike",
+                    "verified_album_save",
+                    "track_release_identity",
+                    "multi_file_streaming_history",
+                    "danceability_acousticness_instrumentalness_filters",
                     "occurrence_handles",
                     "limit_vs_take_separation",
                     "two_tier_rrf_hybrid_search",
@@ -2671,6 +2890,7 @@ fn execute_command(cli: &Cli, format: OutputFormat, warnings: &[String]) -> Resu
                         }
                         RemotePlaylistItemsOutcome::Hydrated { snapshot_id, items } => {
                             let links = artist_links(&items);
+                            let releases = track_releases(&items);
                             let ingest: Vec<IngestItem> =
                                 items.into_iter().map(remote_to_ingest).collect();
                             let snap_ref = snapshot_id.as_deref().or(meta.snapshot_id.as_deref());
@@ -2682,6 +2902,7 @@ fn execute_command(cli: &Cli, format: OutputFormat, warnings: &[String]) -> Resu
                                 &ingest,
                             )?;
                             store.record_track_artists(&links)?;
+                            store.record_releases(&releases)?;
                             hydrated += 1;
                         }
                     }
@@ -2697,10 +2918,14 @@ fn execute_command(cli: &Cli, format: OutputFormat, warnings: &[String]) -> Resu
                     eprintln!("spoticli sync: fetching Liked Songs");
                 }
                 let wm_pair = watermark.as_ref().map(|(t, a)| (t.as_str(), a.as_str()));
-                let liked = client.fetch_liked_tracks(wm_pair).await?;
+                let mut liked = client.fetch_liked_tracks(wm_pair).await?;
+                if liked.hit_watermark && liked.total < prev_liked_count {
+                    liked = client.fetch_liked_tracks(None).await?;
+                }
+                let releases = track_releases(&liked.items);
+                let liked_links = artist_links(&liked.items);
                 let (liked_count, pruned) = if *full || !liked.hit_watermark {
                     let count = liked.items.len();
-                    let liked_links = artist_links(&liked.items);
                     let pairs: Vec<(IngestItem, String)> = liked
                         .items
                         .into_iter()
@@ -2711,35 +2936,18 @@ fn execute_command(cli: &Cli, format: OutputFormat, warnings: &[String]) -> Resu
                         })
                         .collect();
                     let pruned = store.replace_liked(&pairs)?;
-                    store.record_track_artists(&liked_links)?;
-                    (count, pruned)
-                } else if liked.total < prev_liked_count {
-                    let all_liked = client.fetch_liked_tracks(None).await?;
-                    let count = all_liked.items.len();
-                    let liked_links = artist_links(&all_liked.items);
-                    let all_pairs: Vec<(IngestItem, String)> = all_liked
-                        .items
-                        .into_iter()
-                        .map(|item| {
-                            let added =
-                                item.added_at.clone().unwrap_or_else(|| observed_at.clone());
-                            (remote_to_ingest(item), added)
-                        })
-                        .collect();
-                    let pruned = store.replace_liked(&all_pairs)?;
-                    store.record_track_artists(&liked_links)?;
                     (count, pruned)
                 } else {
                     let count = liked.items.len();
-                    let liked_links = artist_links(&liked.items);
                     for item in liked.items {
                         let added = item.added_at.clone().unwrap_or_else(|| observed_at.clone());
                         let ing = remote_to_ingest(item);
                         store.upsert_liked(&ing, &added)?;
                     }
-                    store.record_track_artists(&liked_links)?;
                     (count, 0)
                 };
+                store.record_releases(&releases)?;
+                store.record_track_artists(&liked_links)?;
 
                 Ok::<_, SpotiError>((
                     hydrated,
@@ -3064,30 +3272,9 @@ fn execute_command(cli: &Cli, format: OutputFormat, warnings: &[String]) -> Resu
         Command::History { sub } => match sub {
             HistoryCmd::Import { files } => {
                 let store = open_store(cli)?;
-                let mut tracks_updated = 0usize;
-                for path in files {
-                    let raw = std::fs::read_to_string(path).map_err(|err| {
-                        SpotiError::new(
-                            ErrorCode::EBadArg,
-                            format!("failed reading history file `{}`: {err}", path.display()),
-                        )
-                    })?;
-                    for stat in parse_streaming_history_json(&raw)? {
-                        store.set_track_history(
-                            &stat.track_id,
-                            stat.plays,
-                            Some(stat.skip_rate),
-                        )?;
-                        tracks_updated += 1;
-                    }
-                }
-                store.mark_history_imported(&utc_now_iso())?;
                 let env = ResponseEnvelope {
                     meta: simple_meta("history.imported", started),
-                    data: serde_json::json!({
-                        "files_processed": files.len(),
-                        "track_stats_applied": tracks_updated,
-                    }),
+                    data: import_history(&store, files)?,
                     warnings: warnings.to_vec(),
                     next_steps: Vec::new(),
                 };
@@ -3300,6 +3487,38 @@ fn execute_command(cli: &Cli, format: OutputFormat, warnings: &[String]) -> Resu
                 next_steps,
             };
             render_value(&env, format)
+        }
+        Command::Set {
+            sub:
+                SetCmd::Import {
+                    file,
+                    save_as,
+                    provenance,
+                },
+        } => {
+            let name = save_as.strip_prefix("s:").ok_or_else(|| {
+                SpotiError::new(ErrorCode::EBadArg, "expected --save-as s:<name>")
+            })?;
+            let raw = read_input_file(file)?;
+            let mut store = open_store(cli)?;
+            let source = provenance.as_deref().unwrap_or("URI manifest");
+            let report = store.import_set(name, &raw, source, &utc_now_iso())?;
+            let mut meta = simple_meta("set.imported", started);
+            meta.set = Some(save_as.clone());
+            meta.selected = Some(report.accepted);
+            render_value(
+                &ResponseEnvelope {
+                    meta,
+                    data: serde_json::json!({
+                        "set": save_as, "provenance": source, "accepted": report.accepted,
+                        "duplicates": report.duplicates, "absent": report.absent,
+                        "unplayable": report.unplayable,
+                    }),
+                    warnings: warnings.to_vec(),
+                    next_steps: Vec::new(),
+                },
+                format,
+            )
         }
         Command::Select {
             source,
@@ -3839,6 +4058,107 @@ fn execute_command(cli: &Cli, format: OutputFormat, warnings: &[String]) -> Resu
             };
             render_value(&env, format)
         }
+        Command::Unlike { .. } | Command::SaveAlbum { .. } => {
+            let mut store = open_store(cli)?;
+            let mut out_warnings = warnings.to_vec();
+            let mut seen = HashSet::new();
+            let (source, risk, steps, held) = match cmd {
+                Command::Unlike {
+                    source,
+                    allow_unplayable,
+                } => {
+                    let homes = store.permanent_homes()?;
+                    let (_, coverage, rows) = store.load_source_occurrences(source)?;
+                    if coverage != Coverage::Complete {
+                        return Err(SpotiError::new(
+                            ErrorCode::EStale,
+                            "unlike requires a complete source",
+                        ));
+                    }
+                    let mut accepted = Vec::new();
+                    let mut held = 0;
+                    for row in rows {
+                        let Some(uri) = row
+                            .uri
+                            .filter(|u| row.liked && u.starts_with("spotify:track:"))
+                        else {
+                            held += 1;
+                            continue;
+                        };
+                        if !seen.insert(uri.clone())
+                            || (!allow_unplayable && row.playable == Some(false))
+                        {
+                            held += 1;
+                            continue;
+                        }
+                        let home = homes.get(&uri).ok_or_else(|| {
+                            SpotiError::new(
+                                ErrorCode::EWouldOrphan,
+                                format!(
+                                    "{uri} has no exact owned playlist or verified saved album home"
+                                ),
+                            )
+                        })?;
+                        accepted.push((uri, home.clone()));
+                    }
+                    let steps = accepted
+                        .chunks(LIBRARY_URIS_BATCH_LIMIT)
+                        .map(|batch| {
+                            let (uris, homes) = batch.iter().cloned().unzip();
+                            PlanStep::UnlikeTracks {
+                                uris,
+                                homes,
+                                allow_unplayable: *allow_unplayable,
+                            }
+                        })
+                        .collect();
+                    (source.as_str(), "unlike", steps, held)
+                }
+                Command::SaveAlbum { uris } => {
+                    let mut albums = Vec::new();
+                    for uri in uris {
+                        if !uri.strip_prefix("spotify:album:").is_some_and(|id| {
+                            !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric())
+                        }) {
+                            return Err(SpotiError::new(
+                                ErrorCode::EBadArg,
+                                format!("invalid album URI: {uri}"),
+                            ));
+                        }
+                        if seen.insert(uri.clone()) {
+                            albums.push(uri.clone());
+                        }
+                    }
+                    let steps = albums
+                        .chunks(LIBRARY_URIS_BATCH_LIMIT)
+                        .map(|batch| PlanStep::SaveAlbums {
+                            uris: batch.to_vec(),
+                        })
+                        .collect();
+                    ("albums", "save_albums", steps, uris.len() - albums.len())
+                }
+                _ => unreachable!(),
+            };
+            if held > 0 {
+                out_warnings.push(format!("{held} duplicate or ineligible entries excluded"));
+            }
+            let plan = store.compile_and_save_plan(&utc_now_iso(), |id| {
+                encode_compiled_plan(spoticli_tx::library_plan(id, source, risk, steps, held)?)
+            })?;
+            render_value(
+                &ResponseEnvelope {
+                    meta: simple_meta("plan.compiled", started),
+                    data: &plan,
+                    warnings: out_warnings,
+                    next_steps: vec![NextStep {
+                        action: "review".to_owned(),
+                        cmd: format!("spoticli plan show {}", plan.plan_id),
+                        why: "review exact membership, digest and quota before applying".to_owned(),
+                    }],
+                },
+                format,
+            )
+        }
         Command::Unfollow {
             playlists,
             orphans,
@@ -3952,9 +4272,8 @@ fn execute_command(cli: &Cli, format: OutputFormat, warnings: &[String]) -> Resu
                     let plan: CompiledPlan = serde_json::from_str(&json_str).map_err(|err| {
                         SpotiError::new(ErrorCode::EInternal, format!("corrupt plan json: {err}"))
                     })?;
-                    if let Some(exp) = expect {
-                        verify_expected_digest(&plan, exp)?;
-                    }
+                    verify_expected_digest(&plan, expect.as_deref().unwrap_or(&plan.digest))?;
+                    check_library_steps(&store, &plan, |_| false)?;
                     let env = ResponseEnvelope {
                         meta: simple_meta("plan.check", started),
                         data: serde_json::json!({
@@ -3974,6 +4293,7 @@ fn execute_command(cli: &Cli, format: OutputFormat, warnings: &[String]) -> Resu
                         SpotiError::new(ErrorCode::EInternal, format!("corrupt plan json: {err}"))
                     })?;
                     verify_expected_digest(&plan, expect)?;
+                    check_library_steps(&store, &plan, |_| false)?;
 
                     // Before the first request: what the plan costs, against the window
                     // budget and the daily caps. A plan that fits after a wait is refused
@@ -3999,6 +4319,7 @@ fn execute_command(cli: &Cli, format: OutputFormat, warnings: &[String]) -> Resu
                         my_user.as_deref(),
                         &plan,
                         &run,
+                        &[],
                         &mut out_warnings,
                     ))??;
 
@@ -4074,6 +4395,10 @@ fn execute_command(cli: &Cli, format: OutputFormat, warnings: &[String]) -> Resu
                         .iter()
                         .map(|state| matches!(state, StepState::Confirmed { .. }))
                         .collect();
+                    verify_expected_digest(&plan, &run.plan_digest)?;
+                    check_library_steps(&store, &plan, |idx| {
+                        confirmed.get(idx).copied().unwrap_or(false)
+                    })?;
                     let estimate = plan_estimate(
                         &store,
                         &plan,
@@ -4097,6 +4422,7 @@ fn execute_command(cli: &Cli, format: OutputFormat, warnings: &[String]) -> Resu
                         my_user.as_deref(),
                         &plan,
                         &run,
+                        &confirmed,
                         &mut out_warnings,
                     ))??;
                     if let Err(err) = exec_res {
@@ -4165,6 +4491,62 @@ fn simple_meta(kind: &str, started: Instant) -> EnvelopeMeta {
         shown: None,
         next_cursor: None,
     }
+}
+
+fn check_library_steps(
+    store: &Store,
+    plan: &CompiledPlan,
+    done: impl Fn(usize) -> bool,
+) -> Result<()> {
+    spoticli_tx::check_home_retirements(plan)?;
+    let mut current = None;
+    for (idx, step) in plan.steps.iter().enumerate() {
+        if done(idx) {
+            continue;
+        }
+        match step {
+            PlanStep::UnsaveAlbums { uris } => {
+                for uri in uris {
+                    store.ensure_album_removable(uri)?;
+                }
+            }
+            PlanStep::UnlikeTracks {
+                uris,
+                homes,
+                allow_unplayable,
+            } => {
+                let (available, liked) = if let Some(data) = current.as_ref() {
+                    data
+                } else {
+                    let liked: BTreeMap<_, _> = store
+                        .load_liked_occurrences()?
+                        .into_iter()
+                        .filter_map(|row| Some((row.uri?, row.playable)))
+                        .collect();
+                    current.insert((store.permanent_homes()?, liked))
+                };
+                for (track, home) in uris.iter().zip(homes) {
+                    if available.get(track) != Some(home) {
+                        return Err(SpotiError::new(
+                            ErrorCode::EWouldOrphan,
+                            format!("home changed for {track}"),
+                        ));
+                    }
+                    if liked
+                        .get(track)
+                        .is_none_or(|playable| !allow_unplayable && *playable == Some(false))
+                    {
+                        return Err(SpotiError::new(
+                            ErrorCode::EStale,
+                            format!("like or playability changed for {track}"),
+                        ));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 fn render_plan_data(

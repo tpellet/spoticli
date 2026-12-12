@@ -192,6 +192,17 @@ pub fn parse_ref(input: &str) -> ParsedRef {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrackRelease {
+    pub track_id: String,
+    pub album_id: String,
+    pub album_type: Option<String>,
+    pub total_tracks: Option<u32>,
+    pub disc_number: Option<u32>,
+    pub track_number: Option<u32>,
+    pub duration_ms: Option<u32>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AudioFeatures {
     pub tempo: Option<f64>,

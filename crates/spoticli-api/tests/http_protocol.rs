@@ -178,7 +178,11 @@ fn track_item_json(idx: usize, key: &str) -> Value {
 #[tokio::test]
 async fn fetch_playlist_items_paginates_55_mixed_items_across_two_pages() {
     let (base_url, recorded) = spawn_mock_server(|_idx, req| {
-        if req.target == "/playlists/pl_mix/items?limit=50&offset=0" {
+        if req.target == "/playlists/pl_mix?fields=snapshot_id" {
+            return MockResponse::ok_json(&json!({"snapshot_id":"snap_55"}));
+        }
+        // A server can return a short first page. Advance by observed items, not requested limit.
+        if req.target == "/playlists/pl_mix/items?limit=100&offset=0" {
             let mut items = Vec::with_capacity(50);
             for i in 0..47 {
                 items.push(track_item_json(i, "item"));
@@ -215,12 +219,11 @@ async fn fetch_playlist_items_paginates_55_mixed_items_across_two_pages() {
                 "item": null
             }));
             MockResponse::ok_json(&json!({
-                "snapshot_id": "snap_55",
                 "total": 55,
-                "next": "https://api.spotify.com/v1/playlists/pl_mix/items?limit=50&offset=50",
+                "next": "https://api.spotify.com/v1/playlists/pl_mix/items?limit=100&offset=50",
                 "items": items
             }))
-        } else if req.target == "/playlists/pl_mix/items?limit=50&offset=50" {
+        } else if req.target == "/playlists/pl_mix/items?limit=100&offset=50" {
             let items = vec![
                 track_item_json(50, "track"),
                 track_item_json(51, "track"),
@@ -245,7 +248,7 @@ async fn fetch_playlist_items_paginates_55_mixed_items_across_two_pages() {
 
     let client = SpotifyClient::with_base_url(&base_url, "test-token").expect("build client");
     let outcome = client
-        .fetch_playlist_items("pl_mix")
+        .fetch_playlist_state("pl_mix")
         .await
         .expect("fetch paginated items");
 
@@ -287,11 +290,68 @@ async fn fetch_playlist_items_paginates_55_mixed_items_across_two_pages() {
     assert_eq!(items[54].kind, ItemKind::Unavailable);
 
     let reqs = recorded.lock().expect("lock recorded");
-    assert_eq!(reqs.len(), 2);
-    assert_eq!(reqs[0].method, "GET");
-    assert_eq!(reqs[0].target, "/playlists/pl_mix/items?limit=50&offset=0");
-    assert_eq!(reqs[0].auth.as_deref(), Some("Bearer test-token"));
-    assert_eq!(reqs[1].target, "/playlists/pl_mix/items?limit=50&offset=50");
+    assert_eq!(reqs.len(), 4);
+    assert!(
+        reqs.iter()
+            .all(|r| r.method == "GET" && r.auth.as_deref() == Some("Bearer test-token"))
+    );
+    assert_eq!(reqs[0].target, "/playlists/pl_mix?fields=snapshot_id");
+    assert_eq!(reqs[1].target, "/playlists/pl_mix/items?limit=100&offset=0");
+    assert_eq!(
+        reqs[2].target,
+        "/playlists/pl_mix/items?limit=100&offset=50"
+    );
+    assert_eq!(reqs[3].target, reqs[0].target);
+}
+
+#[tokio::test]
+async fn snapshot_change_discards_mixed_pages_and_restarts_at_zero() {
+    let (base_url, recorded) = spawn_mock_server(|idx, req| match req.target.as_str() {
+        "/playlists/moving?fields=snapshot_id" => MockResponse::ok_json(&json!({
+            "snapshot_id": if idx == 0 { "old" } else { "current" }
+        })),
+        "/playlists/moving/items?limit=100&offset=0" => MockResponse::ok_json(&json!({
+            "items":[track_item_json(idx, "item")], "next":"more"
+        })),
+        "/playlists/moving/items?limit=100&offset=1" => MockResponse::ok_json(&json!({
+            "items":[track_item_json(idx, "item")], "next":null
+        })),
+        _ => MockResponse::json(404, "Not Found", &json!({})),
+    })
+    .await;
+    let client = SpotifyClient::with_base_url(&base_url, "test-token").unwrap();
+    let RemotePlaylistItemsOutcome::Hydrated { snapshot_id, items } =
+        client.fetch_playlist_state("moving").await.unwrap()
+    else {
+        panic!("expected accessible playlist");
+    };
+    assert_eq!(snapshot_id.as_deref(), Some("current"));
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0].track_id.as_deref(), Some("trk_005"));
+    assert_eq!(items[1].track_id.as_deref(), Some("trk_006"));
+    assert_eq!(recorded.lock().unwrap().len(), 8);
+}
+
+#[tokio::test]
+async fn unstable_or_missing_snapshot_fails_closed_after_at_most_three_retries() {
+    for missing in [false, true] {
+        let (base_url, recorded) = spawn_mock_server(move |idx, req| {
+            if req.target == "/playlists/moving?fields=snapshot_id" {
+                if missing {
+                    return MockResponse::ok_json(&json!({}));
+                }
+                return MockResponse::ok_json(&json!({"snapshot_id":format!("v{idx}")}));
+            }
+            MockResponse::ok_json(&json!({"items":[], "next":null}))
+        })
+        .await;
+        let client = SpotifyClient::with_base_url(&base_url, "test-token").unwrap();
+        let err = client.fetch_playlist_state("moving").await.unwrap_err();
+        assert_eq!(err.code, ErrorCode::ESnapshotConflict);
+        let reqs = recorded.lock().unwrap();
+        assert_eq!(reqs.len(), if missing { 1 } else { 12 });
+        assert!(reqs.iter().all(|r| r.method == "GET"));
+    }
 }
 
 #[tokio::test]
@@ -316,7 +376,7 @@ async fn fetch_playlist_items_returns_restricted_on_403() {
     assert_eq!(reqs.len(), 1);
     assert_eq!(
         reqs[0].target,
-        "/playlists/37i9dQZF1DXcBWIGoYBM5M/items?limit=50&offset=0"
+        "/playlists/37i9dQZF1DXcBWIGoYBM5M/items?limit=100&offset=0"
     );
 }
 
@@ -328,7 +388,6 @@ async fn retry_after_429_retries_automatically_and_succeeds_on_second_attempt() 
                 .with_header("Retry-After", "1")
         } else {
             MockResponse::ok_json(&json!({
-                "snapshot_id": "snap_after_retry",
                 "next": null,
                 "items": [track_item_json(1, "item")]
             }))
@@ -351,7 +410,7 @@ async fn retry_after_429_retries_automatically_and_succeeds_on_second_attempt() 
     let RemotePlaylistItemsOutcome::Hydrated { snapshot_id, items } = outcome else {
         panic!("expected Hydrated outcome after retry");
     };
-    assert_eq!(snapshot_id.as_deref(), Some("snap_after_retry"));
+    assert_eq!(snapshot_id, None);
     assert_eq!(items.len(), 1);
 
     let reqs = recorded.lock().expect("lock recorded");

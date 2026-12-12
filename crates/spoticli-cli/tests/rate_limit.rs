@@ -45,6 +45,11 @@ impl Scripted {
 
 #[derive(Debug, Default)]
 struct Mock {
+    unplayable: Vec<String>,
+    library: Vec<String>,
+    foreign: Vec<String>,
+    library_batches: Vec<usize>,
+    features: Vec<Value>,
     /// Playlist ID -> (`snapshot_id`, artist IDs); each artist has one track `trk_<artist>`.
     playlists: BTreeMap<String, (String, Vec<String>)>,
     /// Genres per artist. An artist that is not listed answers `genres: []`.
@@ -94,23 +99,60 @@ impl Mock {
                 .find_map(|(name, value)| (name == key).then_some(value))
         };
         let ok = |body: Value| (200, None, body);
+        let page_start = query_value("offset")
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(0);
         match (method, path) {
             ("GET", "/v1/me") => ok(json!({"id": "me", "display_name": "Rate Tester"})),
             ("GET", "/v1/me/playlists") => ok(json!({
-                "next": null,
-                "items": self.playlists.iter().map(|(id, (snapshot, artists))| json!({
+                "next": (page_start + 50 < self.playlists.len()).then_some("more"),
+                "items": self.playlists.iter().skip(page_start).take(50).map(|(id, (snapshot, artists))| json!({
                     "id": id,
                     "name": format!("Playlist {id}"),
                     "description": "",
-                    "owner": {"id": "me"},
+                    "owner": {"id": if self.foreign.contains(id) { "other" } else { "me" }},
                     "collaborative": false,
                     "public": false,
                     "snapshot_id": snapshot,
                     "items": {"total": artists.len()}
                 })).collect::<Vec<_>>()
             })),
-            ("GET", "/v1/me/tracks") => ok(json!({"total": 0, "next": null, "items": []})),
-            ("GET", "/v1/recco/audio-features") => ok(json!({"content": []})),
+            ("GET", "/v1/me/tracks") => {
+                let tracks: Vec<_> = self.library.iter().filter_map(|uri| {
+                    let id = uri.strip_prefix("spotify:track:")?;
+                    Some(json!({"added_at":"2026-01-02T00:00:00Z","track":{
+                        "id":id,"uri":uri,"name":id,"type":"track",
+                        "is_playable": !self.unplayable.iter().any(|a| id == format!("trk_{a}")),
+                        "artists":[{"name":"Test"}],
+                        "album":{"id":"releaseA","name":"One","album_type":"compilation","total_tracks":45},
+                        "disc_number":2,"track_number":3
+                    }}))
+                }).collect();
+                ok(json!({"total":tracks.len(),"next":null,"items":tracks}))
+            }
+            ("GET", "/v1/me/library/contains") | ("PUT" | "DELETE", "/v1/me/library") => {
+                let uris: Vec<_> = query_value("uris")
+                    .unwrap()
+                    .split(',')
+                    .map(|u| u.replace("%3A", ":"))
+                    .collect();
+                if method == "GET" {
+                    return ok(json!(
+                        uris.iter()
+                            .map(|u| self.library.contains(u))
+                            .collect::<Vec<_>>()
+                    ));
+                }
+                self.library_batches.push(uris.len());
+                for uri in uris {
+                    self.library.retain(|u| u != &uri);
+                    if method == "PUT" {
+                        self.library.push(uri);
+                    }
+                }
+                ok(json!({}))
+            }
+            ("GET", "/v1/recco/audio-features") => ok(json!({"content": self.features})),
             ("POST", "/v1/accounts/api/token") => ok(json!({
                 "access_token": "AT_refreshed",
                 "token_type": "Bearer",
@@ -161,6 +203,17 @@ impl Mock {
                     None => (404, None, json!({"error": "playlist not found"})),
                 }
             }
+            ("GET", path)
+                if path.starts_with("/v1/playlists/") && query == "fields=snapshot_id" =>
+            {
+                match self
+                    .playlists
+                    .get(path.trim_start_matches("/v1/playlists/"))
+                {
+                    Some((snapshot, _)) => ok(json!({"snapshot_id":snapshot})),
+                    None => (404, None, json!({"error": "playlist not found"})),
+                }
+            }
             ("GET", path) if path.starts_with("/v1/playlists/") && path.ends_with("/items") => {
                 let id = path
                     .trim_start_matches("/v1/playlists/")
@@ -169,8 +222,7 @@ impl Mock {
                 let offset = number("offset").unwrap_or(0);
                 let limit = number("limit").unwrap_or(100).min(100);
                 match self.playlists.get(id) {
-                    Some((snapshot, artists)) => ok(json!({
-                        "snapshot_id": snapshot,
+                    Some((_, artists)) => ok(json!({
                         "total": artists.len(),
                         "next": (offset + limit < artists.len()).then_some("more"),
                         "items": artists.iter().skip(offset).take(limit).map(|artist| json!({
@@ -181,9 +233,10 @@ impl Mock {
                                 "id": format!("trk_{artist}"),
                                 "uri": format!("spotify:track:trk_{artist}"),
                                 "name": format!("Track by {artist}"),
-                                "is_playable": true,
+                                "is_playable": !self.unplayable.contains(artist),
                                 "artists": [{"id": artist, "name": format!("Name of {artist}")}],
-                                "album": {"name": "Album", "release_date": "2024-06-15"}
+                                "album": {"id":"releaseB","name": "Album", "release_date": "2024-06-15", "album_type":"album","total_tracks":10},
+                                "disc_number":1,"track_number":7,"duration_ms":12500
                             }
                         })).collect::<Vec<_>>()
                     })),
@@ -396,6 +449,377 @@ fn meta(db: &Path, key: &str) -> Option<String> {
         .expect("open test mirror")
         .get_meta(key)
         .expect("read mirror_meta")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn select_audio_ranges_preserve_unknowns_and_saved_membership() {
+    let mut mock = Mock::with_artists("feat", 3, 3);
+    mock.features = vec![
+        json!({"href":"https://open.spotify.com/track/trk_feat_000","danceability":0.6,"instrumentalness":0.9,"acousticness":0.5}),
+        json!({"href":"https://open.spotify.com/track/trk_feat_001","danceability":0.3,"instrumentalness":0.2,"acousticness":0.1}),
+    ];
+    let server = spawn_mock(mock).await;
+    let db = unique_test_db("query_features");
+    let call = |args: &[&str]| run(&db, &server, args);
+    call(&["sync"]).data();
+    call(&["enrich", "--skip-genres"]).data();
+    let rows = call(&[
+        "select",
+        "p:pl_000",
+        "--where",
+        "danceability:0.6..0.7 instrumentalness:>0.8 acousticness:0.5",
+        "--save-as",
+        "s:quiet",
+    ])
+    .data();
+    assert_eq!(rows.as_array().unwrap().len(), 1);
+    assert_eq!(rows[0]["uri"], "spotify:track:trk_feat_000");
+    assert_eq!(
+        call(&["select", "s:quiet", "--where", "acousticness:>=0.5"]).data(),
+        rows
+    );
+    let neg = call(&["select", "p:pl_000", "--where", "-instrumentalness:>0.8"]).data();
+    assert_eq!(neg.as_array().unwrap().len(), 1);
+    assert_eq!(neg[0]["uri"], "spotify:track:trk_feat_001");
+    assert_eq!(
+        call(&["select", "p:pl_000", "--where", "danceability:NaN"]).error()["code"],
+        "E_BAD_ARG"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn history_merges_exports_preserves_short_plays_and_rejects_broken_batches() {
+    let server = spawn_mock(Mock::with_artists("x", 2, 2)).await;
+    let db = unique_test_db("events");
+    let call = |args: &[&str]| run(&db, &server, args);
+    call(&["sync"]).data();
+    let a = db.with_extension("extended.json");
+    let b = db.with_extension("account.json");
+    let c = db.with_extension("extended2.json");
+    let event = json!({"ts":"2025-01-01T12:00:18Z","spotify_track_uri":"spotify:track:trk_x_000","ms_played":5000,"reason_end":"trackdone"});
+    std::fs::write(&a, json!([event,{"ts":"2025-01-01T12:02:00Z","spotify_track_uri":"spotify:track:unknown","ms_played":60000}]).to_string()).unwrap();
+    std::fs::write(&b, json!([
+        {"endTime":"2025-01-01 12:00","artistName":"Name of x_000","trackName":"Track by x_000","msPlayed":5000},
+        {"endTime":"2025-02-01 12:00","artistName":"Name of x_000","trackName":"Track by x_000","msPlayed":12500},
+        {"endTime":"2025-05-01 12:00","artistName":"Missing","trackName":"Missing","msPlayed":33000}
+    ]).to_string()).unwrap();
+    std::fs::write(&c, json!([event,{"ts":"2025-03-01T12:02:00Z","spotify_track_uri":"spotify:track:trk_x_000","ms_played":5000,"reason_end":"fwdbtn"}]).to_string()).unwrap();
+    let import = || {
+        call(&[
+            "history",
+            "import",
+            b.to_str().unwrap(),
+            a.to_str().unwrap(),
+            c.to_str().unwrap(),
+        ])
+    };
+    let r = import().data();
+    assert_eq!(r["matched_events"], 3);
+    assert_eq!(r["skipped_events"], 2);
+    assert_eq!(r["duplicate_events"], 2);
+    assert_eq!(r["first_date"], "2025-01-01");
+    assert_eq!(r["last_date"], "2025-03-01");
+    assert_eq!(r["track_stats_applied"], 1);
+    std::fs::write(&c, "invalid").unwrap();
+    assert_eq!(import().error()["code"], "E_BAD_ARG");
+    let selected = call(&["select", "p:pl_000", "--where", "plays:2 skip_rate:<0.34"]).data();
+    assert_eq!(selected[0]["uri"], "spotify:track:trk_x_000");
+    assert!((selected[0]["skip_rate"].as_f64().unwrap() - 1.0 / 3.0).abs() < 1e-8);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unlike_checks_exact_owned_homes_and_undo_restores_batches() {
+    let mut mock = Mock::with_artists("x", 43, 42);
+    mock.library = (0..43)
+        .map(|i| format!("spotify:track:trk_x_{i:03}"))
+        .collect();
+    mock.foreign.push("pl_001".into());
+    mock.unplayable.push("x_041".into());
+    let server = spawn_mock(mock).await;
+    let db = unique_test_db("unlike");
+    let call = |args: &[&str]| run(&db, &server, args);
+    call(&["sync"]).data();
+    assert_eq!(call(&["unlike", "liked"]).error()["code"], "E_WOULD_ORPHAN");
+    let plan = call(&["unlike", "p:pl_000"]).data();
+    assert_eq!(plan["accounting"]["held_in_source"], 1);
+    let all = call(&["unlike", "p:pl_000", "--allow-unplayable"]).data();
+    assert_eq!(all["accounting"]["assigned_occurrences"], 42);
+    let id = plan["plan_id"].as_str().unwrap();
+    assert_ne!(call(&["plan", "apply", id, "--expect", "bad"]).code, 0);
+    let apply = |p: &Value| {
+        call(&[
+            "plan",
+            "apply",
+            p["plan_id"].as_str().unwrap(),
+            "--expect",
+            p["digest"].as_str().unwrap(),
+        ])
+    };
+    let lost = server
+        .lock()
+        .playlists
+        .get_mut("pl_000")
+        .unwrap()
+        .1
+        .pop()
+        .unwrap();
+    let held = server
+        .lock()
+        .playlists
+        .get_mut("pl_000")
+        .unwrap()
+        .1
+        .pop()
+        .unwrap();
+    assert_eq!(apply(&plan).error()["code"], "E_WOULD_ORPHAN");
+    assert!(server.lock().library_batches.is_empty());
+    server
+        .lock()
+        .playlists
+        .get_mut("pl_000")
+        .unwrap()
+        .1
+        .extend([held, lost]);
+    let run = apply(&plan).data();
+    assert_eq!(server.lock().library_batches, [40, 1]);
+    assert_eq!(ledger_units(&db, "write"), 2);
+    assert_eq!(
+        call(&["items", "liked", "--all"])
+            .data()
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    let undo = call(&["run", "undo", run["run_id"].as_str().unwrap()]).data();
+    apply(&undo).data();
+    assert_eq!(server.lock().library.len(), 43);
+    assert_eq!(server.lock().library_batches, [40, 1, 1, 40]);
+    assert_eq!(ledger_units(&db, "write"), 4);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn same_plan_retirement_or_track_removal_blocks_unlike_before_any_write() {
+    use spoticli_core::PlanDigest;
+    use spoticli_tx::{CompiledPlan, PlanStep};
+    let mut mock = Mock::with_artists("home", 1, 1);
+    let track = "spotify:track:trk_home_000";
+    mock.library.push(track.to_owned());
+    let server = spawn_mock(mock).await;
+    let db = unique_test_db("retiring_home");
+    let call = |args: &[&str]| run(&db, &server, args);
+    call(&["sync"]).data();
+    let original: CompiledPlan = serde_json::from_value(call(&["unlike", "liked"]).data()).unwrap();
+    let mut store = Store::open(&db).unwrap();
+    let before = server.lock().log.len();
+    for removal in [
+        PlanStep::UnfollowPlaylist {
+            playlist_id: "pl_000".into(),
+            uri: "spotify:playlist:pl_000".into(),
+        },
+        PlanStep::DeleteUriFromPlaylist {
+            playlist_id: "pl_000".into(),
+            expected_snapshot: None,
+            uris: vec![track.to_owned()],
+        },
+    ] {
+        // Compose two individually valid operations under a single reviewed digest.
+        let plan = store
+            .compile_and_save_plan("2026-01-01", |id| {
+                let mut plan = original.clone();
+                plan.plan_id = id.to_owned();
+                plan.steps.push(removal);
+                plan.digest = PlanDigest::compute(&(&plan.steps, &plan.accounting)).0;
+                Ok((
+                    plan.digest.clone(),
+                    plan.risk.clone(),
+                    serde_json::to_string(&plan).unwrap(),
+                    plan,
+                ))
+            })
+            .unwrap();
+        for action in ["check", "apply"] {
+            assert_eq!(
+                call(&["plan", action, &plan.plan_id, "--expect", &plan.digest]).error()["code"],
+                "E_WOULD_ORPHAN"
+            );
+        }
+    }
+    assert_eq!(server.lock().log.len(), before);
+    assert_eq!(server.lock().library, [track]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unlike_quota_stop_rechecks_remaining_home_and_resumes_only_the_tail() {
+    let mut mock = Mock::with_artists("tail", 41, 41);
+    mock.library = (0..41)
+        .map(|i| format!("spotify:track:trk_tail_{i:03}"))
+        .collect();
+    let server = spawn_mock(mock).await;
+    let db = unique_test_db("unlike_resume");
+    let call = |args: &[&str]| run(&db, &server, args);
+    call(&["sync"]).data();
+    let plan = call(&["unlike", "p:pl_000"]).data();
+    let mut cmd = spoticli(&db, &server.base_url);
+    cmd.env("SPOTICLI_SPOTIFY_DAILY_CAPS", "write=1").args([
+        "plan",
+        "apply",
+        plan["plan_id"].as_str().unwrap(),
+        "--expect",
+        plan["digest"].as_str().unwrap(),
+    ]);
+    let error = finish(cmd).error();
+    assert_eq!(error["code"], "E_QUOTA");
+    let id = error["fix"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("spoticli run resume ")
+        .unwrap();
+    assert_eq!(server.lock().library_batches, [40]);
+    server.lock().foreign.push("pl_000".to_owned());
+    assert_eq!(
+        call(&["run", "resume", id]).error()["code"],
+        "E_WOULD_ORPHAN"
+    );
+    assert_eq!(server.lock().library_batches, [40]);
+    server.lock().foreign.clear();
+    let resumed = call(&["run", "resume", id]).data();
+    assert_eq!(resumed["status"], "completed");
+    assert_eq!(
+        resumed["request_estimate"]["quota_24h"]["write"]["needed"],
+        1
+    );
+    assert_eq!(server.lock().library_batches, [40, 1]);
+    assert!(server.lock().library.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn synced_release_identity_and_live_album_membership_guard_unlike() {
+    let mut mock = Mock::with_artists("x", 1, 1);
+    mock.library.push("spotify:track:loose".into());
+    let server = spawn_mock(mock).await;
+    let db = unique_test_db("release");
+    let call = |args: &[&str]| run(&db, &server, args);
+    let apply = |p: &Value| {
+        call(&[
+            "plan",
+            "apply",
+            p["plan_id"].as_str().unwrap(),
+            "--expect",
+            p["digest"].as_str().unwrap(),
+        ])
+    };
+    assert_eq!(call(&["sync"]).data()["spotify_requests"], 3);
+    let store = Store::open(&db).unwrap();
+    let r = store.track_release("loose").unwrap().unwrap();
+    assert_eq!(r.album_id, "releaseA");
+    assert_eq!(r.album_type.as_deref(), Some("compilation"));
+    assert_eq!(
+        (r.total_tracks, r.disc_number, r.track_number),
+        (Some(45), Some(2), Some(3))
+    );
+    assert_eq!(
+        store.track_release("trk_x_000").unwrap().unwrap().album_id,
+        "releaseB"
+    );
+    assert_eq!(store.track_release("unknown").unwrap(), None);
+    assert_eq!(call(&["unlike", "liked"]).error()["code"], "E_WOULD_ORPHAN");
+    let save = apply(&call(&["save-album", "spotify:album:releaseA"]).data()).data();
+    let plan = call(&["unlike", "liked"]).data();
+    server
+        .lock()
+        .library
+        .retain(|u| !u.starts_with("spotify:album:"));
+    assert_eq!(apply(&plan).error()["code"], "E_WOULD_ORPHAN");
+    server.lock().library.push("spotify:album:releaseA".into());
+    let removed = apply(&plan).data();
+    let undo = |r: &Value| call(&["run", "undo", r["run_id"].as_str().unwrap()]).data();
+    let unsave = undo(&save);
+    assert_eq!(apply(&unsave).error()["code"], "E_WOULD_ORPHAN");
+    apply(&undo(&removed)).data();
+    apply(&unsave).data();
+    assert_eq!(server.lock().library, ["spotify:track:loose"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn album_undo_preserves_preexisting_saves() {
+    let mut mock = Mock::default();
+    mock.library.push("spotify:album:old".into());
+    let server = spawn_mock(mock).await;
+    let db = unique_test_db("save_album");
+    let call = |args: &[&str]| run(&db, &server, args);
+    let apply = |p: &Value| {
+        call(&[
+            "plan",
+            "apply",
+            p["plan_id"].as_str().unwrap(),
+            "--expect",
+            p["digest"].as_str().unwrap(),
+        ])
+        .data()
+    };
+    assert_eq!(
+        call(&["save-album", "spotify:track:bad"]).error()["code"],
+        "E_BAD_ARG"
+    );
+    let plan = call(&[
+        "save-album",
+        "spotify:album:old",
+        "spotify:album:new",
+        "spotify:album:new",
+    ])
+    .data();
+    assert!(server.lock().log.is_empty());
+    let saved = apply(&plan);
+    assert_eq!(server.lock().library.len(), 2);
+    let undo = call(&["run", "undo", saved["run_id"].as_str().unwrap()]).data();
+    apply(&undo);
+    assert_eq!(server.lock().library, ["spotify:album:old"]);
+    assert_eq!(server.lock().library_batches, [1, 1]);
+    assert_eq!(ledger_units(&db, "write"), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ordered_set_import_feeds_create_and_add_without_remote_writes() {
+    let mut mock = Mock::with_artists("x", 4, 3);
+    mock.unplayable.push("x_001".into());
+    let server = spawn_mock(mock).await;
+    let db = unique_test_db("manifest");
+    let call = |args: &[&str]| run(&db, &server, args);
+    call(&["sync"]).data();
+    let before = server.lock().log.len();
+    let file = db.with_extension("txt");
+    let import = || {
+        call(&[
+            "set",
+            "import",
+            file.to_str().unwrap(),
+            "--save-as",
+            "s:m",
+            "--provenance",
+            "review",
+        ])
+    };
+    std::fs::write(&file, "# first\nspotify:track:trk_x_002 # intro\n\nspotify:track:trk_x_001\nspotify:track:absent\nspotify:track:trk_x_002\nspotify:track:trk_x_000\n").unwrap();
+    let data = import().data();
+    assert_eq!(data["accepted"], 2);
+    assert_eq!(data["duplicates"], json!(["spotify:track:trk_x_002"]));
+    assert_eq!(data["unplayable"], json!(["spotify:track:trk_x_001"]));
+    assert_eq!(data["absent"], json!(["spotify:track:absent"]));
+    for bad in ["# empty", "spotify:track:trk_x_000\nspotify:album:x"] {
+        std::fs::write(&file, bad).unwrap();
+        assert_eq!(import().error()["code"], "E_BAD_ARG");
+    }
+    let expected = json!(["spotify:track:trk_x_002", "spotify:track:trk_x_000"]);
+    assert_eq!(
+        call(&["create", "Pilot", "--from", "s:m"]).data()["steps"][1]["uris"],
+        expected
+    );
+    assert_eq!(
+        call(&["add", "s:m", "--to", "p:pl_001"]).data()["steps"][0]["uris"],
+        expected
+    );
+    assert_eq!(server.lock().log.len(), before);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1017,6 +1441,31 @@ async fn daily_read_cap_stops_a_sync_at_a_resumable_point_and_later_runs_send_no
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sync_213_playlists_uses_100_item_pages_and_exact_read_budget() {
+    let mut mock = Mock::with_artists("page", 213, 1);
+    mock.playlists
+        .get_mut("pl_000")
+        .unwrap()
+        .1
+        .extend((0..100).map(|n| format!("extra{n}")));
+    mock.playlists.get_mut("pl_001").unwrap().1.clear();
+    let server = spawn_mock(mock).await;
+    let db = unique_test_db("pages");
+    let sync = run(&db, &server, &["sync", "--full"]).data();
+    assert_eq!(sync["playlists_hydrated"], 213);
+    assert_eq!(sync["spotify_requests"], 220);
+    assert_eq!(ledger_units(&db, "read"), 220);
+    let mock = server.lock();
+    assert_eq!(mock.count("GET", "/v1/me/playlists?limit=50"), 5);
+    assert_eq!(mock.count("GET", "/v1/playlists/"), 214);
+    assert_eq!(
+        mock.count("GET", "/v1/playlists/pl_000/items?limit=100&offset=100"),
+        1
+    );
+    assert_eq!(mock.count("GET", "/v1/me/tracks?limit=50"), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn plan_apply_estimates_writes_and_never_crosses_the_daily_write_cap() {
     // `pl_000` holds 250 tracks, `pl_001` holds 10.
     let server = spawn_mock(Mock::with_artists("w", 260, 250)).await;
@@ -1057,7 +1506,7 @@ async fn plan_apply_estimates_writes_and_never_crosses_the_daily_write_cap() {
     assert_eq!(ledger_units(&db, "write"), 1);
 
     // Append the 250 tracks of `pl_000` to the 10 of `pl_001`: 3 write requests of at most
-    // 100 URIs, 1 + 6 pages to read the target before and after, 6 pages to refresh the mirror.
+    // 100 URIs, 1 + 3 + 3 item pages and 2 metadata reads for each of those three scans.
     let add = run(&db, &server, &["add", "Playlist pl_000", "--to", "Renamed"]).data();
     let plan_id = add["plan_id"].as_str().expect("plan id").to_owned();
     let digest = add["digest"].as_str().expect("digest").to_owned();

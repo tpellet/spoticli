@@ -62,6 +62,17 @@ pub enum PlanStep {
         uris: Vec<String>,
         api_batches: usize,
     },
+    UnlikeTracks {
+        uris: Vec<String>,
+        homes: Vec<String>,
+        allow_unplayable: bool,
+    },
+    SaveAlbums {
+        uris: Vec<String>,
+    },
+    UnsaveAlbums {
+        uris: Vec<String>,
+    },
     DeleteUriFromPlaylist {
         playlist_id: String,
         expected_snapshot: Option<String>,
@@ -810,8 +821,60 @@ pub fn compile_lis_sort_plan(
     })
 }
 
+/// Each library batch is a separate checkpoint, including the last partial batch.
+pub fn library_plan(
+    plan_id: &str,
+    source: &str,
+    risk: &str,
+    steps: Vec<PlanStep>,
+    held: usize,
+) -> Result<CompiledPlan> {
+    let mut n = 0;
+    for step in &steps {
+        let uris = match step {
+            PlanStep::UnlikeTracks { uris, homes, .. } if uris.len() == homes.len() => uris,
+            PlanStep::SaveAlbums { uris }
+            | PlanStep::UnsaveAlbums { uris }
+            | PlanStep::SaveToLiked { uris, .. } => uris,
+            _ => return Err(SpotiError::new(ErrorCode::EBadArg, "invalid library step")),
+        };
+        if uris.is_empty() || uris.len() > LIBRARY_URIS_BATCH_LIMIT {
+            return Err(SpotiError::new(
+                ErrorCode::EBadArg,
+                "invalid library batch size",
+            ));
+        }
+        n += uris.len();
+    }
+    if n == 0 {
+        return Err(SpotiError::new(
+            ErrorCode::EBadArg,
+            "no eligible library changes",
+        ));
+    }
+    let accounting = ConservationAccounting {
+        input_occurrences: n + held,
+        assigned_occurrences: n,
+        held_in_source: held,
+        source_removals: if risk == "unlike" { n } else { 0 },
+        orphaned_tracks: 0,
+        local_preserved: 0,
+        estimated_api_calls: steps.len(),
+    };
+    Ok(CompiledPlan {
+        plan_id: plan_id.to_owned(),
+        digest: PlanDigest::compute(&(&steps, &accounting)).0,
+        risk: risk.to_owned(),
+        source: source.to_owned(),
+        accounting,
+        steps,
+    })
+}
+
 pub fn verify_expected_digest(plan: &CompiledPlan, expected_digest: &str) -> Result<()> {
-    if plan.digest == expected_digest {
+    if plan.digest == expected_digest
+        && PlanDigest::compute(&(&plan.steps, &plan.accounting)).0 == expected_digest
+    {
         Ok(())
     } else {
         Err(SpotiError::new(
@@ -873,6 +936,9 @@ pub struct RunRecord {
     pub step_states: Vec<StepState>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub step_progress: BTreeMap<usize, StepProgress>,
+    /// Only URIs absent before this run may be removed by album undo.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub new_albums: BTreeMap<usize, Vec<String>>,
 }
 
 impl RunRecord {
@@ -885,6 +951,7 @@ impl RunRecord {
             resolved_refs: BTreeMap::new(),
             step_states: vec![StepState::Pending; plan.steps.len()],
             step_progress: BTreeMap::new(),
+            new_albums: BTreeMap::new(),
         }
     }
 }
@@ -937,6 +1004,8 @@ pub trait RemotePort {
     /// Saves up to `LIBRARY_URIS_BATCH_LIMIT` URIs into Liked Songs / library.
     fn save_liked(&mut self, uris: &[String]) -> impl Future<Output = Result<()>>;
 
+    fn library_contains(&mut self, uris: &[String]) -> impl Future<Output = Result<Vec<bool>>>;
+
     /// Deletes all occurrences of `uris` from a playlist, guarded by `expected_snapshot`.
     fn delete_uris(
         &mut self,
@@ -988,6 +1057,103 @@ pub trait RemotePort {
     }
 }
 
+/// A plan cannot retire a required home or delete the exact track it relies on.
+pub fn check_home_retirements(plan: &CompiledPlan) -> Result<()> {
+    let mut retired = HashSet::new();
+    let mut removed = HashSet::new();
+    for step in &plan.steps {
+        match step {
+            PlanStep::UnfollowPlaylist { playlist_id, uri } => {
+                retired.insert(format!("spotify:playlist:{playlist_id}"));
+                retired.insert(uri.clone());
+            }
+            PlanStep::UnsaveAlbums { uris } => retired.extend(uris.iter().cloned()),
+            PlanStep::DeleteUriFromPlaylist {
+                playlist_id, uris, ..
+            } => {
+                removed.extend(uris.iter().map(|uri| (playlist_id.as_str(), uri)));
+            }
+            _ => {}
+        }
+    }
+    for step in &plan.steps {
+        if let PlanStep::UnlikeTracks { uris, homes, .. } = step
+            && (uris.len() != homes.len()
+                || uris.iter().zip(homes).any(|(track, home)| {
+                    retired.contains(home)
+                        || home
+                            .strip_prefix("spotify:playlist:")
+                            .is_some_and(|id| removed.contains(&(id, track)))
+                }))
+        {
+            return Err(SpotiError::new(
+                ErrorCode::EWouldOrphan,
+                "plan removes or lacks a required home",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Check every pending batch before the first deletion.
+async fn verify_homes(
+    plan: &CompiledPlan,
+    run: &RunRecord,
+    port: &mut impl RemotePort,
+) -> Result<()> {
+    let mut playlists = BTreeMap::<&str, Vec<&String>>::new();
+    let mut albums = HashSet::new();
+    check_home_retirements(plan)?;
+    for (step, state) in plan.steps.iter().zip(&run.step_states) {
+        match step {
+            PlanStep::UnlikeTracks { uris, homes, .. }
+                if !matches!(state, StepState::Confirmed { .. }) =>
+            {
+                for (track, home) in uris.iter().zip(homes) {
+                    if let Some(id) = home.strip_prefix("spotify:playlist:") {
+                        playlists.entry(id).or_default().push(track);
+                    } else if home.starts_with("spotify:album:") {
+                        albums.insert(home.clone());
+                    } else {
+                        return Err(SpotiError::new(ErrorCode::EWouldOrphan, "invalid home"));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if !albums.is_empty() {
+        let uris: Vec<_> = albums.into_iter().collect();
+        let flags = port.library_contains(&uris).await?;
+        if flags.len() != uris.len() || flags.contains(&false) {
+            return Err(SpotiError::new(
+                ErrorCode::EWouldOrphan,
+                "required album is no longer saved",
+            ));
+        }
+    }
+    if !playlists.is_empty() {
+        let owned = port.list_owned_playlists().await?;
+        for (id, required) in playlists {
+            if !owned.iter().any(|(pid, _, _)| pid == id) {
+                return Err(SpotiError::new(
+                    ErrorCode::EWouldOrphan,
+                    format!("playlist {id} is no longer owned"),
+                ));
+            }
+            let (_, slots) = port.fetch_playlist_state(id).await?;
+            let actual: HashSet<_> = slots.into_iter().flatten().collect();
+            if required.iter().any(|uri| !actual.contains(*uri)) {
+                return Err(SpotiError::new(
+                    ErrorCode::EWouldOrphan,
+                    format!("playlist {id} lost a required track"),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Executes or resumes a `CompiledPlan` against `port`, updating `run` in place so any network
 /// drop, verification failure, or snapshot conflict leaves a durable `RunStatus::Partial` ledger
 /// that can be safely resumed without creating duplicate playlists or duplicate tracks.
@@ -1027,6 +1193,10 @@ pub async fn execute_or_resume_plan(
         ));
     }
 
+    if let Err(err) = verify_homes(plan, run, port).await {
+        run.status = RunStatus::Partial;
+        return Err(err);
+    }
     run.status = RunStatus::Running;
 
     let mut step_idx = 0usize;
@@ -1090,6 +1260,7 @@ pub async fn execute_or_resume_plan(
             &plan.steps[step_idx],
             &mut run.resolved_refs,
             &mut run.step_progress,
+            &mut run.new_albums,
             port,
         )
         .await
@@ -1170,6 +1341,7 @@ async fn execute_step(
     step: &PlanStep,
     resolved_refs: &mut BTreeMap<String, String>,
     step_progress: &mut BTreeMap<usize, StepProgress>,
+    new_albums: &mut BTreeMap<usize, Vec<String>>,
     port: &mut impl RemotePort,
 ) -> Result<Option<String>> {
     match step {
@@ -1333,6 +1505,32 @@ async fn execute_step(
                 *public,
             )
             .await?;
+            Ok(None)
+        }
+        PlanStep::SaveAlbums { uris } => {
+            let flags = port.library_contains(uris).await?;
+            let missing: Vec<_> = uris
+                .iter()
+                .zip(flags)
+                .filter(|(_, present)| !present)
+                .map(|(uri, _)| uri.clone())
+                .collect();
+            new_albums
+                .entry(step_idx)
+                .or_insert_with(|| missing.clone());
+            if !missing.is_empty() {
+                port.follow_uris(&missing).await?;
+                if port.library_contains(uris).await?.contains(&false) {
+                    return Err(SpotiError::new(
+                        ErrorCode::EVerifyFailed,
+                        "album save not confirmed",
+                    ));
+                }
+            }
+            Ok(None)
+        }
+        PlanStep::UnlikeTracks { uris, .. } | PlanStep::UnsaveAlbums { uris } => {
+            port.unfollow_uris(uris).await?;
             Ok(None)
         }
         PlanStep::SaveToLiked { uris, .. } => {
@@ -1500,6 +1698,33 @@ pub fn compile_undo_plan(
     }
 
     match original_plan.risk.as_str() {
+        "save_albums" | "unlike" => {
+            let mut steps = Vec::new();
+            for (idx, step) in original_plan.steps.iter().enumerate().rev() {
+                if !matches!(run.step_states.get(idx), Some(StepState::Confirmed { .. })) {
+                    continue;
+                }
+                match step {
+                    PlanStep::UnlikeTracks { uris, .. } => steps.push(PlanStep::SaveToLiked {
+                        uris: uris.clone(),
+                        api_batches: 1,
+                    }),
+                    PlanStep::SaveAlbums { .. } => {
+                        if let Some(uris) = run.new_albums.get(&idx).filter(|v| !v.is_empty()) {
+                            steps.push(PlanStep::UnsaveAlbums { uris: uris.clone() });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            library_plan(
+                undo_plan_id,
+                &original_plan.source,
+                "undo_library",
+                steps,
+                0,
+            )
+        }
         "additive_split" | "create_playlist" => Ok(compile_undo_additive_split(
             undo_plan_id,
             run,

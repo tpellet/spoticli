@@ -127,8 +127,8 @@ upstream_limits! {
     SAVED_TRACKS_PAGE_LIMIT: usize = 50, "spotify", Documented,
         "Maximum `limit` of GET /me/tracks.",
         "https://developer.spotify.com/reference/web-api/open-api-schema-personal.yaml";
-    PLAYLIST_ITEMS_READ_LIMIT: usize = 50, "spotify", Chosen,
-        "`limit` spoticli sends to GET /playlists/{id}/items. The Personal OpenAPI spec documents a maximum of 100; spoticli stays at the 50 its protocol tests pin.",
+    PLAYLIST_ITEMS_READ_LIMIT: usize = 100, "spotify", Documented,
+        "Maximum limit for GET /playlists/{playlist_id}/items in the Personal OpenAPI schema.",
         "https://developer.spotify.com/reference/web-api/open-api-schema-personal.yaml";
     PLAYLIST_ITEMS_WRITE_LIMIT: usize = 100, "spotify", Documented,
         "Maximum items per POST or DELETE /playlists/{id}/items request.",

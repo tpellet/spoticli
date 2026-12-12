@@ -8,6 +8,21 @@ use spoticli_core::{
     ParsedRef, PlaylistRecord, RefKind, Result, SpotiError, parse_query, parse_ref,
 };
 
+fn database_error(err: impl std::fmt::Display) -> SpotiError {
+    SpotiError::new(
+        ErrorCode::EInternal,
+        format!("mirror operation failed: {err}"),
+    )
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct ImportReport {
+    pub accepted: usize,
+    pub duplicates: Vec<String>,
+    pub absent: Vec<String>,
+    pub unplayable: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IngestItem {
     pub kind: ItemKind,
@@ -222,6 +237,20 @@ impl Store {
                     added_at TEXT NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS track_releases (
+                    track_id TEXT PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE,
+                    album_id TEXT NOT NULL,
+                    album_type TEXT,
+                    total_tracks INTEGER,
+                    disc_number INTEGER,
+                    track_number INTEGER,
+                    duration_ms INTEGER
+                );
+                CREATE TABLE IF NOT EXISTS saved_albums (uri TEXT PRIMARY KEY);
+                CREATE TABLE IF NOT EXISTS album_homes (
+                    track_uri TEXT PRIMARY KEY,
+                    album_uri TEXT NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS sets (
                     name TEXT PRIMARY KEY,
                     source_desc TEXT NOT NULL,
@@ -239,6 +268,7 @@ impl Store {
                     album TEXT NOT NULL,
                     year INTEGER,
                     kind TEXT NOT NULL,
+                    added_at TEXT,
                     PRIMARY KEY (set_name, ord)
                 );
 
@@ -306,7 +336,27 @@ impl Store {
                     ErrorCode::EInternal,
                     format!("schema initialization failed: {err}"),
                 )
-            })
+            })?;
+        let has_dates = |conn: &Connection| {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('set_members') WHERE name='added_at')",
+                [], |row| row.get::<_, bool>(0)
+            ).map_err(database_error)
+        };
+        if !has_dates(&self.conn)? {
+            // Another CLI may migrate the same older mirror between the probe and the lock.
+            let tx = rusqlite::Transaction::new_unchecked(
+                &self.conn,
+                rusqlite::TransactionBehavior::Immediate,
+            )
+            .map_err(database_error)?;
+            if !has_dates(&tx)? {
+                tx.execute("ALTER TABLE set_members ADD COLUMN added_at TEXT", [])
+                    .map_err(database_error)?;
+            }
+            tx.commit().map_err(database_error)?;
+        }
+        Ok(())
     }
 
     pub fn upsert_playlist_meta(&self, pl: &PlaylistRecord) -> Result<()> {
@@ -779,6 +829,39 @@ impl Store {
             .map_err(db_err)
     }
 
+    pub fn history_catalog(&self) -> Result<Vec<HistoryTrack>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT t.uri,t.artist,t.title,r.duration_ms FROM tracks t
+             LEFT JOIN track_releases r ON r.track_id=t.id WHERE t.uri='spotify:track:' || t.id",
+            )
+            .map_err(database_error)?;
+        stmt.query_map([], |row| {
+            Ok(HistoryTrack {
+                uri: row.get(0)?,
+                artist: row.get(1)?,
+                title: row.get(2)?,
+                duration_ms: row.get(3)?,
+            })
+        })
+        .map_err(database_error)?
+        .collect::<rusqlite::Result<_>>()
+        .map_err(database_error)
+    }
+
+    pub fn apply_history(&self, stats: &[(String, u32, f64)], imported_at: &str) -> Result<()> {
+        if stats.is_empty() {
+            return Ok(());
+        }
+        let tx = self.conn.unchecked_transaction().map_err(database_error)?;
+        for (id, plays, skip_rate) in stats {
+            self.set_track_history(id, *plays, Some(*skip_rate))?;
+        }
+        self.mark_history_imported(imported_at)?;
+        tx.commit().map_err(database_error)
+    }
+
     pub fn set_track_history(
         &self,
         track_id: &str,
@@ -961,6 +1044,127 @@ impl Store {
         Ok(())
     }
 
+    pub fn record_releases(
+        &mut self,
+        releases: &[spoticli_core::model::TrackRelease],
+    ) -> Result<()> {
+        let tx = self.conn.transaction().map_err(database_error)?;
+        {
+            let mut insert = tx
+                .prepare(
+                    "INSERT OR REPLACE INTO track_releases
+                 (track_id,album_id,album_type,total_tracks,disc_number,track_number,duration_ms)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7)",
+                )
+                .map_err(database_error)?;
+            for r in releases {
+                insert
+                    .execute(params![
+                        r.track_id,
+                        r.album_id,
+                        r.album_type,
+                        r.total_tracks,
+                        r.disc_number,
+                        r.track_number,
+                        r.duration_ms
+                    ])
+                    .map_err(database_error)?;
+            }
+        }
+        tx.commit().map_err(database_error)
+    }
+
+    pub fn track_release(&self, id: &str) -> Result<Option<spoticli_core::model::TrackRelease>> {
+        self.conn.query_row(
+            "SELECT album_id,album_type,total_tracks,disc_number,track_number,duration_ms FROM track_releases WHERE track_id=?1",
+            [id], |row| Ok(spoticli_core::model::TrackRelease {
+                track_id: id.to_owned(),
+                album_id: row.get(0)?,
+                album_type: row.get(1)?,
+                total_tracks: row.get(2)?,
+                disc_number: row.get(3)?,
+                track_number: row.get(4)?,
+                duration_ms: row.get(5)?,
+            })
+        ).optional().map_err(database_error)
+    }
+
+    /// Exact track URIs only. Prefer an owned playlist over a verified album.
+    pub fn permanent_homes(&self) -> Result<HashMap<String, String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT o.uri, 'spotify:playlist:' || p.id
+             FROM playlists p JOIN occurrences o ON p.latest_view_id=o.view_id
+             WHERE p.owned_by_me=1 AND p.coverage='complete' AND o.kind='track' AND o.uri IS NOT NULL
+             UNION ALL
+             SELECT t.uri, a.uri FROM tracks t JOIN track_releases r ON r.track_id=t.id
+             JOIN saved_albums a ON a.uri='spotify:album:' || r.album_id
+             WHERE t.uri='spotify:track:' || t.id ORDER BY 2 DESC"
+        ).map_err(database_error)?;
+        let mut homes = HashMap::new();
+        for row in stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .map_err(database_error)?
+        {
+            let (uri, home) = row.map_err(database_error)?;
+            homes.entry(uri).or_insert(home);
+        }
+        Ok(homes)
+    }
+
+    pub fn record_album_state(&mut self, uris: &[String], saved: bool) -> Result<()> {
+        let sql = if saved {
+            "INSERT OR IGNORE INTO saved_albums(uri) VALUES (?1)"
+        } else {
+            "DELETE FROM saved_albums WHERE uri=?1"
+        };
+        let tx = self.conn.transaction().map_err(database_error)?;
+        for uri in uris {
+            tx.execute(sql, [uri]).map_err(database_error)?;
+        }
+        tx.commit().map_err(database_error)
+    }
+
+    pub fn ensure_album_removable(&self, uri: &str) -> Result<()> {
+        let used: bool = self
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM album_homes WHERE album_uri=?1)",
+                [uri],
+                |r| r.get(0),
+            )
+            .map_err(database_error)?;
+        if used {
+            return Err(SpotiError::new(
+                ErrorCode::EWouldOrphan,
+                format!("restore unliked tracks relying on {uri} before unsaving it"),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn record_unliked(&mut self, uris: &[String], homes: &[String]) -> Result<()> {
+        let tx = self.conn.transaction().map_err(database_error)?;
+        for (uri, home) in uris.iter().zip(homes) {
+            let id = uri
+                .strip_prefix("spotify:track:")
+                .ok_or_else(|| SpotiError::new(ErrorCode::EBadArg, "expected a track URI"))?;
+            tx.execute(
+                "DELETE FROM liked_tracks WHERE track_id=(SELECT id FROM tracks
+                 WHERE id=?1 AND uri=?2)",
+                [id, uri],
+            )
+            .map_err(database_error)?;
+            if home.starts_with("spotify:album:") {
+                tx.execute(
+                    "INSERT OR REPLACE INTO album_homes VALUES (?1,?2)",
+                    [uri, home],
+                )
+                .map_err(database_error)?;
+            }
+        }
+        tx.commit().map_err(database_error)
+    }
+
     pub fn record_saved_liked_uris(&mut self, uris: &[String], added_at: &str) -> Result<usize> {
         let db_err = |err: rusqlite::Error| {
             SpotiError::new(
@@ -982,6 +1186,8 @@ impl Store {
                     && !tid.is_empty()
                 {
                     inserted += stmt.execute(params![tid, added_at]).map_err(db_err)?;
+                    tx.execute("DELETE FROM album_homes WHERE track_uri=?1", [uri])
+                        .map_err(db_err)?;
                 }
             }
         }
@@ -1333,13 +1539,39 @@ impl Store {
             None => Expr::MatchAll,
         };
 
-        let mut selected: Vec<OccurrenceRow> = base_rows
-            .into_iter()
-            .filter(|row| {
-                expr.evaluate(row, &|r, s| self.eval_membership(r, s))
-                    .is_true()
-            })
-            .collect();
+        let mut selected = Vec::new();
+        let mut features = expr.needs_audio_features().then(|| self.conn.prepare_cached(
+            "SELECT danceability,acousticness,instrumentalness FROM audio_features WHERE track_id=?1"
+        )).transpose().map_err(database_error)?;
+        for row in base_rows {
+            let audio = if let (Some(stmt), Some(id)) = (
+                &mut features,
+                row.uri
+                    .as_deref()
+                    .and_then(|u| u.strip_prefix("spotify:track:")),
+            ) {
+                stmt.query_row([id], |r| {
+                    Ok(AudioFeatures {
+                        tempo: row.bpm,
+                        energy: row.energy,
+                        valence: row.valence,
+                        danceability: r.get(0)?,
+                        acousticness: r.get(1)?,
+                        instrumentalness: r.get(2)?,
+                    })
+                })
+                .optional()
+                .map_err(database_error)?
+            } else {
+                None
+            };
+            if expr
+                .evaluate_with_audio(&row, &|r, s| self.eval_membership(r, s), audio.as_ref())
+                .is_true()
+            {
+                selected.push(row);
+            }
+        }
 
         if let Some(take_n) = req.take_membership {
             selected.truncate(take_n);
@@ -1480,6 +1712,75 @@ impl Store {
         }
     }
 
+    /// Validate and replace atomically. An empty or malformed manifest leaves the old set intact.
+    pub fn import_set(
+        &mut self,
+        name: &str,
+        manifest: &str,
+        provenance: &str,
+        created_at: &str,
+    ) -> Result<ImportReport> {
+        if name.is_empty() || name.chars().any(char::is_whitespace) {
+            return Err(SpotiError::new(ErrorCode::EBadArg, "expected s:<name>"));
+        }
+        let tx = self.conn.transaction().map_err(database_error)?;
+        tx.execute(
+            "INSERT OR REPLACE INTO sets(name,source_desc,created_at) VALUES (?1,?2,?3)",
+            params![name, provenance, created_at],
+        )
+        .map_err(database_error)?;
+        tx.execute("DELETE FROM set_members WHERE set_name=?1", [name])
+            .map_err(database_error)?;
+        let mut seen = HashSet::new();
+        let mut report = ImportReport::default();
+        for (line, raw) in manifest.lines().enumerate() {
+            let uri = raw.split('#').next().unwrap_or_default().trim();
+            if uri.is_empty() {
+                continue;
+            }
+            let Some(id) = uri.strip_prefix("spotify:track:").filter(|id| {
+                !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            }) else {
+                return Err(SpotiError::new(
+                    ErrorCode::EBadArg,
+                    format!("expected a track URI at line {}", line + 1),
+                ));
+            };
+            if !seen.insert(uri) {
+                report.duplicates.push(uri.to_owned());
+                continue;
+            }
+            let playable = tx
+                .query_row(
+                    "SELECT playable FROM tracks WHERE id=?1 AND uri=?2",
+                    [id, uri],
+                    |r| r.get::<_, Option<bool>>(0),
+                )
+                .optional()
+                .map_err(database_error)?;
+            match playable {
+                None => report.absent.push(uri.to_owned()),
+                Some(Some(false)) => report.unplayable.push(uri.to_owned()),
+                Some(_) => {
+                    tx.execute(
+                        "INSERT INTO set_members(set_name,ord,occ_ref,track_id,uri,title,artist,album,year,kind)
+                         SELECT ?1,?2,?3,id,uri,title,artist,album,year,'track' FROM tracks WHERE id=?4",
+                        params![name, report.accepted as i64, format!("s:{name}/{}", report.accepted), id],
+                    ).map_err(database_error)?;
+                    report.accepted += 1;
+                }
+            }
+        }
+        if report.accepted == 0 {
+            return Err(SpotiError::new(
+                ErrorCode::EBadArg,
+                format!("no usable tracks: {report:?}"),
+            ));
+        }
+        tx.commit().map_err(database_error)?;
+        Ok(report)
+    }
+
     pub fn save_set(
         &self,
         name: &str,
@@ -1508,8 +1809,8 @@ impl Store {
                 .prepare_cached(
                     "
                     INSERT INTO set_members (
-                        set_name, ord, occ_ref, track_id, uri, title, artist, album, year, kind
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                        set_name, ord, occ_ref, track_id, uri, title, artist, album, year, kind, added_at
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
                     ",
                 )
                 .map_err(|err| {
@@ -1534,6 +1835,7 @@ impl Store {
                     row.album,
                     row.year,
                     row.kind.as_str(),
+                    row.added_at,
                 ])
                 .map_err(|err| {
                     SpotiError::new(
@@ -1582,7 +1884,7 @@ impl Store {
             .prepare(
                 "
                 SELECT sm.ord, sm.occ_ref, sm.track_id, sm.uri, sm.title, sm.artist, sm.album, sm.year, sm.kind,
-                       af.tempo, af.energy, af.valence, COALESCE(t.plays, 0), t.skip_rate, t.playable, t.isrc
+                       af.tempo, af.energy, af.valence, COALESCE(t.plays, 0), t.skip_rate, t.playable, t.isrc, sm.added_at
                 FROM set_members sm
                 LEFT JOIN tracks t ON t.id = sm.track_id
                 LEFT JOIN audio_features af ON af.track_id = sm.track_id
@@ -1621,7 +1923,7 @@ impl Store {
                     album: r.get(6)?,
                     year: r.get(7)?,
                     isrc: r.get(15)?,
-                    added_at: None,
+                    added_at: r.get(16)?,
                     bpm: r.get(9)?,
                     energy: r.get(10)?,
                     valence: r.get(11)?,
@@ -2340,6 +2642,13 @@ impl Store {
     }
 }
 
+pub struct HistoryTrack {
+    pub uri: String,
+    pub artist: String,
+    pub title: String,
+    pub duration_ms: Option<u32>,
+}
+
 fn insert_tags_and_refresh_fts(conn: &Connection, track_id: &str, tags: &[&str]) -> Result<()> {
     {
         let mut stmt = conn
@@ -2556,6 +2865,57 @@ mod tests {
             added_at: Some("2025-01-10T12:00:00Z".to_owned()),
             playable: Some(true),
         }
+    }
+
+    #[test]
+    fn legacy_selection_survives_release_migration_and_reopen() {
+        let path = std::env::temp_dir().join(format!(
+            "spoticli_legacy_{}_{}.sqlite3",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch("
+            CREATE TABLE sets(name TEXT PRIMARY KEY,source_desc TEXT NOT NULL,created_at TEXT NOT NULL);
+            CREATE TABLE set_members(
+                set_name TEXT NOT NULL REFERENCES sets(name) ON DELETE CASCADE,
+                ord INTEGER NOT NULL,occ_ref TEXT NOT NULL,track_id TEXT,uri TEXT,
+                title TEXT NOT NULL,artist TEXT NOT NULL,album TEXT NOT NULL,year INTEGER,
+                kind TEXT NOT NULL, PRIMARY KEY(set_name,ord));
+            INSERT INTO sets VALUES('old','liked','2025-01-01');
+            INSERT INTO set_members VALUES('old',0,'liked/0','a','spotify:track:a','Overture','Test','Suite',2001,'track');
+        ").unwrap();
+        drop(conn);
+        let mut store = Store::open(&path).unwrap();
+        assert_eq!(store.load_set("old").unwrap()[0].added_at, None);
+        store
+            .upsert_liked(
+                &sample_ingest("a", "Overture", "Test", "Suite", None),
+                "2025-01-01",
+            )
+            .unwrap();
+        let release = spoticli_core::model::TrackRelease {
+            track_id: "a".into(),
+            album_id: "suite".into(),
+            album_type: Some("album".into()),
+            total_tracks: Some(9),
+            disc_number: Some(1),
+            track_number: Some(2),
+            duration_ms: Some(9000),
+        };
+        store
+            .record_releases(std::slice::from_ref(&release))
+            .unwrap();
+        drop(store);
+        let reopened = Store::open(&path).unwrap();
+        assert_eq!(reopened.track_release("a").unwrap(), Some(release));
+        assert_eq!(
+            reopened.load_set("old").unwrap()[0].uri.as_deref(),
+            Some("spotify:track:a")
+        );
     }
 
     #[test]

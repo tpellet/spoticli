@@ -12,6 +12,7 @@ Cluster:  cluster <src|c:N> [--k N] [--seeds ...] [--assign occ=g] [--label g=na
 Build:    create <name> [--from <src>], add <src> --to <pl>, move <occ...> --from <pl> --to <pl>, rename <pl> <name>
 Edit:     dedupe <pl>, rm <occ...> --from <pl>, sort <pl> --by bpm|year|title|artist|added|arc
 Cleanup:  unfollow <pl...> [--orphans forbid|liked|allow]
+Library:  set import <file> --save-as s:name, save-album <uri...>, unlike <src>
 Plans:    plan {ls|show|check|apply}, run {ls|show|resume|undo}
 Diag:     auth status, doctor, capabilities, introspect [cmd], spoticli robot-docs [guide|commands|query|selectors|cluster|tx|schemas|errors|api-2026|recipes]
 Formats:  auto-TOON when piped, human on TTY; --json | --robot-format toon|json|jsonl|compact|human";
@@ -60,7 +61,7 @@ pub fn render_topic(topic: &str) -> Result<RobotDocPayload> {
         }),
         "commands" => Ok(RobotDocPayload {
             topic: "commands".to_owned(),
-            summary: "All 29 canonical subcommands and forgiving read-only aliases".to_owned(),
+            summary: "All 32 canonical subcommands and forgiving read-only aliases".to_owned(),
             sections: vec![
                 DocSection {
                     heading: "setup_and_mirror".to_owned(),
@@ -68,7 +69,7 @@ pub fn render_topic(topic: &str) -> Result<RobotDocPayload> {
                         "1. auth {login [--client-id <id>] [--redirect-uri <uri>] [--no-browser] [--timeout-secs N] | status} — OAuth PKCE S256 login (no client secret) with automatic proactive and mid-run 401 refresh".to_owned(),
                         "2. sync [--full] — read-only snapshot_id delta mirror of playlists and Liked Songs; prunes unfollowed playlists and unliked tracks; a playlist with an unchanged `snapshot_id` costs no request; estimates its requests from the mirror before the first call (`request_estimate`), stops with `E_QUOTA` at the daily read cap (rerun continues), and reports `spotify_requests`".to_owned(),
                         "3. enrich [--skip-features] [--skip-genres] [--recheck-genres] [--artist-budget N] — ReccoBeats audio features (40/batch) + Spotify artist genres as tags (batch `GET /artists?ids=`, 50 artists per request, one catalog quota unit per artist; at most `--artist-budget` artists per rolling 24 h, default 300, never above the daily catalog cap); resumable; stops the genre phase and records `genres_unavailable` when the first 20 artists have no genres; prints the plan on stderr and reports `request_estimate`, `spotify_requests`, and `reccobeats_requests`".to_owned(),
-                        "4. history import <files...> — import Spotify Extended Streaming History JSON (`Streaming_History_Audio_*.json`) play/skip stats".to_owned(),
+                        "4. history import <files...> — combine Extended Streaming History and Account data JSON files in one invocation. Reports matched_events, skipped_events, duplicate_events, first_date and last_date.".to_owned(),
                         "5. export --dir <dir> — export deterministic one-file-per-playlist TOON archives".to_owned(),
                     ],
                 },
@@ -111,6 +112,14 @@ pub fn render_topic(topic: &str) -> Result<RobotDocPayload> {
                         "29. robot-docs [topic] (alias: docs) — progressive-disclosure agent documentation (`guide|commands|query|selectors|cluster|tx|schemas|errors|api-2026|recipes`)".to_owned(),
                     ],
                 },
+                DocSection {
+                    heading: "sets_and_library".to_owned(),
+                    lines: vec![
+                        "30. set import <file> --save-as s:<name> [--provenance <text>] — keep the first usable occurrence of each track URI in file order. Blank lines and # comments are ignored. Inspect duplicates, absent and unplayable before using the set.".to_owned(),
+                        "31. save-album <spotify:album:ID>... — compile a library save plan. Undo removes only newly saved albums.".to_owned(),
+                        "32. unlike <src> [--allow-unplayable] — compile a removal plan with an exact permanent home for every selected like. The flag permits unplayable tracks and retains the home check.".to_owned(),
+                    ],
+                },
             ],
         }),
         "query" | "selectors" => Ok(RobotDocPayload {
@@ -136,6 +145,7 @@ pub fn render_topic(topic: &str) -> Result<RobotDocPayload> {
                         "Fields: `artist:`, `title:`, `album:`, `tag:`, `isrc:` (case- and hyphen-insensitive normalized matching; `Unknown` if missing), `kind:track|episode|local|unavailable`".to_owned(),
                         "Membership (`in:<ref>`): supported in `items`, `select`, `find`, and `pack` against playlists (`in:p:37i9`), `in:liked`, saved sets (`in:s:house`), and persisted clusters (`in:c:1` or `in:c:1.2`); negate with `-in:<ref>`".to_owned(),
                         "Ranges & comparisons: `year:1990..1999`, `bpm:118..130` (alias `tempo:`), `energy:>0.7`, `valence:<0.4`, `plays:>=5`, `skip_rate:<0.2`, `n_pl:>=2`, `added:<2021-01-01`".to_owned(),
+                        "For `select` and `items`, try `danceability:>=0.65 acousticness:<0.3 instrumentalness:0.4..1`. A missing value stays unknown under negation.".to_owned(),
                         "Flags (3-valued unknown-safe): `liked:true`, `playable:false`, `local:true`, `unique:true`".to_owned(),
                     ],
                 },
@@ -178,6 +188,14 @@ pub fn render_topic(topic: &str) -> Result<RobotDocPayload> {
                     ],
                 },
                 DocSection {
+                    heading: "guarded_library_changes".to_owned(),
+                    lines: vec![
+                        "Import a manifest with `set import focus.txt --save-as s:focus`, then use `create Focus --from s:focus` or `add s:focus --to p:target`. Import changes only the local selection.".to_owned(),
+                        "Apply and verify any required album saves or owned playlist additions first. Run `unlike s:focus` only once the mirror has each exact URI in a complete owned playlist or a verified saved release. Liked Songs and followed playlists never qualify.".to_owned(),
+                        "Review each digest separately. Apply and resume check homes again before removal. A home retired in the same plan is ineligible. Undo compiles a re-like plan. Restore dependent likes before undoing album saves.".to_owned(),
+                    ],
+                },
+                DocSection {
                     heading: "dead_playlist_cleanup".to_owned(),
                     lines: vec![
                         "1. `spoticli audit dead` -> ranked candidates with `unique_at_risk` and a suggested command (`unplayed` flag activates only after `history import`).".to_owned(),
@@ -188,6 +206,7 @@ pub fn render_topic(topic: &str) -> Result<RobotDocPayload> {
                 DocSection {
                     heading: "tx_durability_and_mid_step_recovery".to_owned(),
                     lines: vec![
+                        "Plan reads and mirror refreshes check `GET /playlists/{id}?fields=snapshot_id` before and after paging items. Estimates include both reads per scan. A changed snapshot discards all pages and retries up to three times. Missing or persistently changing snapshots cause `E_SNAPSHOT_CONFLICT`. Bulk sync uses the listing snapshot.".to_owned(),
                         "Sorting compiles to minimal LIS `PUT /playlists/{id}/items` range moves (`LisRangeReorder`) so `added_at` dates and `spotify:local:` items survive.".to_owned(),
                         "Removing `v1/2` from `[A, B, A]` compiles to `DeleteUriFromPlaylist` + journaled `ReinsertSurvivedDuplicates` at exact post-removal indices so surviving duplicates are never lost.".to_owned(),
                         "Mid-step checkpointing: `DeleteUriFromPlaylist` (per 100-URI chunk) and `LisRangeReorder` (per range move) persist `StepProgress { completed_units, last_snapshot }` in `RunRecord.step_progress`, so `run resume <id>` continues from the next unapplied chunk/move and `run undo <id>` algebraically inverts even a partially completed reorder.".to_owned(),
@@ -212,6 +231,7 @@ pub fn render_topic(topic: &str) -> Result<RobotDocPayload> {
                     heading: "plans_and_runs".to_owned(),
                     lines: vec![
                         "CompiledPlan: `{ plan_id, digest (\"b3_<16-hex>\"), risk, source, accounting: ConservationAccounting, steps: [PlanStep] }`".to_owned(),
+                        "Library steps use `unlike_tracks { uris, homes, allow_unplayable }`, `save_albums { uris }` and `unsave_albums { uris }`. The optional RunRecord `new_albums` maps step indices to albums absent before the save.".to_owned(),
                         "ConservationAccounting: `{ input_occurrences, assigned_occurrences, held_in_source, source_removals, orphaned_tracks, local_preserved, estimated_api_calls }`".to_owned(),
                         "Compact plan summaries: steps with >200 URIs/moves are truncated with item counts by default to protect agent context; run `spoticli plan show <id> --full` for raw unabridged arrays (BLAKE3 `digest` always hashes the full canonical plan).".to_owned(),
                         "RunRecord: `{ run_id, plan_id, plan_digest, status (\"running\"|\"partial\"|\"completed\"|\"undone\"), resolved_refs: { temp_ref -> playlist_id }, step_states: [Pending | InFlight | Confirmed { snapshot_id? } | Failed { code, message }], step_progress?: { step_idx -> { completed_units, last_snapshot? } } }`".to_owned(),
@@ -281,9 +301,9 @@ pub fn render_topic(topic: &str) -> Result<RobotDocPayload> {
                     "OAuth Redirect URI & Scopes: `http://localhost` banned; must use `http://127.0.0.1:<port>/callback` + PKCE S256 (no client secret); active Premium required; `auth login` requests the 15 default Web API scopes covering playlists, library, follows, profile, playback, and top/recent reads.".to_owned(),
                     "Automatic Token Refresh: tokens expiring within 60 s refresh proactively before requests, AND `SpotifyClient` automatically refreshes on mid-run HTTP `401` (serialized under a refresh lock, persisting rotated refresh tokens to `auth.json` mode `0600`) so long runs never die mid-flight.".to_owned(),
                     "Playlist create: `POST /me/playlists` (`POST /users/{id}/playlists` removed).".to_owned(),
-                    "Playlist items read (`GET /playlists/{id}/items`): max 50/page, owned or collaborative playlists only (`403` -> `Coverage::Restricted`). `unfollow` supports `Coverage::Restricted` playlists directly (`Coverage::Unobserved` still requires `sync` first).".to_owned(),
+                    "`GET /playlists/{id}/items` reads up to 100 items per page for owned or collaborative playlists. A 403 yields `Coverage::Restricted`. `unfollow` supports restricted playlists directly. Unobserved playlists need `sync` first.".to_owned(),
                     "Playlist items write (`POST/PUT/DELETE /playlists/{id}/items`): max 100/request; `DELETE` is URI-wide.".to_owned(),
-                    "Unified library & batched follow/unfollow (`PUT/DELETE/GET /me/library`): max 40 URIs/request; `spoticli-tx` batches consecutive `UnfollowPlaylist`/`FollowPlaylist` steps into 40-URI calls (`/playlists/{id}/followers` removed); quota pooled at developer-account level.".to_owned(),
+                    "`PUT/DELETE /me/library` batches up to 40 URIs for tracks, albums and playlists. Album checks use `GET /me/library/contains`. All requests count toward the daily ledger.".to_owned(),
                     "Request budgets (proactive, before any `429`): Spotify 60 requests per rolling 30 s (10 back to back, then one every 600 ms); ReccoBeats 120 per 30 s. Spotify publishes no number; 60 is two thirds of the rate a full sync sustained without a `429`. Override with `SPOTICLI_SPOTIFY_BUDGET=<requests per 30 s>` / `SPOTICLI_RECCOBEATS_BUDGET=<n>`.".to_owned(),
                     "`429` rule: the first `429` of a run is waited out (`Retry-After`, else 1 s) and retried once, then the run continues at half speed with no burst; the second `429`, a `QUOTA_EXCEEDED` body, or a `Retry-After` above 300 s stops the run (`E_RATE_LIMITED` / `E_QUOTA` + `retry_after_s`), and the block is recorded in the mirror so later commands fail fast. Wait notices go to `stderr`, also in non-TTY sessions.".to_owned(),
                     "Quotas (Personal tier / Development Mode): counted per developer account across all its apps since July 2026, in unpublished buckets; a multi-ID catalog request costs one unit per item. A quota `429` carries `\"reason\": \"QUOTA_EXCEEDED\"` and a `Retry-After` that can be about 24 h.".to_owned(),
@@ -292,7 +312,7 @@ pub fn render_topic(topic: &str) -> Result<RobotDocPayload> {
                     "Limit registry: `spoticli capabilities` prints `upstream_limits`, one row per limit with value, status (`documented` | `observed` | `chosen`), and source URL. Unpublished by Spotify: the request count per 30 s window, the quota buckets, and their limits.".to_owned(),
                     "Audio features: native `/audio-features` removed in Dev Mode; `spoticli enrich` fetches them from ReccoBeats (40 Spotify IDs/call, no key).".to_owned(),
                     "Genre tags: `spoticli enrich` calls batch `GET /artists?ids=` (Get Several Artists, max 50 IDs, available on the Personal tier since December 2026), at most 300 artists per rolling 24 h by default (`--artist-budget`, bounded by the daily catalog cap). A `403` or `404` on the batch stops the genre phase with `W_ARTIST_BATCH_UNAVAILABLE`; spoticli never falls back to one request per artist. When the first 20 artists come back with `genres: []` and the mirror has never seen a genre, the genre phase stops, `mirror_meta.genres_unavailable` is set, and later runs skip the phase until `enrich --recheck-genres` (`cluster` falls back to acoustic k-means++).".to_owned(),
-                    "Play counts: `spoticli history import` reads Extended Streaming History JSON.".to_owned(),
+                    "`history import` accepts Extended Streaming History and Account data JSON. A positive completed play can count even under 30 seconds. Import all files together to deduplicate them.".to_owned(),
                 ],
             }],
         }),

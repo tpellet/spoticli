@@ -801,6 +801,7 @@ pub struct RemotePlaylistMeta {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteItem {
+    pub release: Option<spoticli_core::model::TrackRelease>,
     pub kind: ItemKind,
     pub track_id: Option<String>,
     pub uri: Option<String>,
@@ -846,7 +847,6 @@ struct SpotifyPage<T> {
     items: Option<Vec<T>>,
     next: Option<String>,
     total: Option<usize>,
-    snapshot_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -891,6 +891,9 @@ struct SpotifyMediaObject {
     is_playable: Option<bool>,
     artists: Option<Vec<SpotifyArtist>>,
     album: Option<SpotifyAlbum>,
+    disc_number: Option<u32>,
+    track_number: Option<u32>,
+    duration_ms: Option<u32>,
     show: Option<SpotifyShow>,
     release_date: Option<String>,
     external_ids: Option<SpotifyExternalIds>,
@@ -904,6 +907,9 @@ struct SpotifyArtist {
 
 #[derive(Debug, Deserialize)]
 struct SpotifyAlbum {
+    id: Option<String>,
+    album_type: Option<String>,
+    total_tracks: Option<u32>,
     name: Option<String>,
     release_date: Option<String>,
 }
@@ -938,6 +944,7 @@ impl SpotifyPlaylistEntry {
         let Some(media) = self.item.or(self.track) else {
             return if entry_is_local {
                 RemoteItem {
+                    release: None,
                     kind: ItemKind::Local,
                     track_id: None,
                     uri: None,
@@ -952,6 +959,7 @@ impl SpotifyPlaylistEntry {
                 }
             } else {
                 RemoteItem {
+                    release: None,
                     kind: ItemKind::Unavailable,
                     track_id: None,
                     uri: None,
@@ -1041,7 +1049,23 @@ impl SpotifyPlaylistEntry {
             .and_then(|e| e.isrc)
             .filter(|s| !s.is_empty());
 
+        let release = media.album.and_then(|a| {
+            let id = track_id.as_ref()?;
+            if kind != ItemKind::Track || uri.as_deref()?.strip_prefix("spotify:track:")? != id {
+                return None;
+            }
+            Some(spoticli_core::model::TrackRelease {
+                track_id: id.clone(),
+                album_id: a.id.filter(|id| !id.is_empty())?,
+                album_type: a.album_type,
+                total_tracks: a.total_tracks,
+                disc_number: media.disc_number,
+                track_number: media.track_number,
+                duration_ms: media.duration_ms,
+            })
+        });
         RemoteItem {
+            release,
             kind,
             track_id,
             uri,
@@ -1223,7 +1247,64 @@ impl SpotifyClient {
         Ok(playlists)
     }
 
-    /// Fetches all items in a playlist via paginated `GET /playlists/{playlist_id}/items`.
+    async fn playlist_snapshot(&self, playlist_id: &str) -> Result<String> {
+        let url = format!(
+            "{}/playlists/{}?fields=snapshot_id",
+            self.base_url,
+            url_encode(playlist_id)
+        );
+        let response = self
+            .send_with_backoff("playlist snapshot", READ, Replay::Safe, || {
+                self.http.get(&url)
+            })
+            .await?;
+        Self::decode_snapshot_response(response)
+            .await?
+            .filter(|id| !id.trim().is_empty())
+            .ok_or_else(|| {
+                SpotiError::new(
+                    ErrorCode::ESnapshotConflict,
+                    format!("playlist `{playlist_id}` metadata did not contain a snapshot_id"),
+                )
+            })
+    }
+
+    /// Guarded reads for plan execution and post-write mirror refresh. The items endpoint
+    /// does not include a snapshot. Never combine slots from two different versions.
+    pub async fn fetch_playlist_state(
+        &self,
+        playlist_id: &str,
+    ) -> Result<RemotePlaylistItemsOutcome> {
+        const MAX_RETRIES: usize = 3;
+        let mut retries = 0;
+        loop {
+            let before = self.playlist_snapshot(playlist_id).await?;
+            let RemotePlaylistItemsOutcome::Hydrated { items, .. } =
+                self.fetch_playlist_items(playlist_id).await?
+            else {
+                return Ok(RemotePlaylistItemsOutcome::Restricted);
+            };
+            let after = self.playlist_snapshot(playlist_id).await?;
+            if before == after {
+                return Ok(RemotePlaylistItemsOutcome::Hydrated {
+                    snapshot_id: Some(after),
+                    items,
+                });
+            }
+            if retries == MAX_RETRIES {
+                return Err(SpotiError::new(
+                    ErrorCode::ESnapshotConflict,
+                    format!(
+                        "playlist `{playlist_id}` changed during paging ({before} to {after}) after {MAX_RETRIES} retries"
+                    ),
+                ));
+            }
+            retries += 1;
+        }
+    }
+
+    /// Fetches item pages for bulk sync, which already has the listing snapshot.
+    /// Transactional callers must use [`Self::fetch_playlist_state`].
     ///
     /// Returns [`RemotePlaylistItemsOutcome::Restricted`] instead of an error when Spotify
     /// responds with HTTP `403` (2026 Development Mode restriction on non-owned playlists).
@@ -1233,7 +1314,6 @@ impl SpotifyClient {
     ) -> Result<RemotePlaylistItemsOutcome> {
         let encoded_id = url_encode(playlist_id);
         let mut items = Vec::new();
-        let mut snapshot_id = None;
         let mut offset = 0usize;
 
         loop {
@@ -1251,9 +1331,6 @@ impl SpotifyClient {
             }
 
             let page: SpotifyPage<SpotifyPlaylistEntry> = Self::decode_response(resp).await?;
-            if let Some(sid) = page.snapshot_id {
-                snapshot_id = Some(sid);
-            }
             let raw_items = page.items.unwrap_or_default();
             let page_len = raw_items.len();
             items.extend(
@@ -1269,7 +1346,10 @@ impl SpotifyClient {
             offset += page_len;
         }
 
-        Ok(RemotePlaylistItemsOutcome::Hydrated { snapshot_id, items })
+        Ok(RemotePlaylistItemsOutcome::Hydrated {
+            snapshot_id: None,
+            items,
+        })
     }
 
     /// Adds URIs to a playlist via `POST /playlists/{playlist_id}/items`, chunked by
@@ -1506,6 +1586,31 @@ impl SpotifyClient {
         Self::decode_response(resp).await
     }
 
+    /// Positional membership results. A partial response cannot prove a home or an undo baseline.
+    pub async fn library_contains(&self, uris: &[String]) -> Result<Vec<bool>> {
+        let mut saved = Vec::with_capacity(uris.len());
+        for chunk in uris.chunks(LIBRARY_URIS_BATCH_LIMIT) {
+            let joined = chunk
+                .iter()
+                .map(|u| url_encode(u))
+                .collect::<Vec<_>>()
+                .join(",");
+            let url = format!("{}/me/library/contains?uris={joined}", self.base_url);
+            let resp = self
+                .send_with_backoff("library check", READ, Replay::Safe, || self.http.get(&url))
+                .await?;
+            let flags: Vec<bool> = Self::decode_response(resp).await?;
+            if flags.len() != chunk.len() {
+                return Err(SpotiError::new(
+                    ErrorCode::EVerifyFailed,
+                    "incomplete library membership response",
+                ));
+            }
+            saved.extend(flags);
+        }
+        Ok(saved)
+    }
+
     /// Saves URIs (tracks, playlists, albums, artists, shows) in batches of 40 via `PUT /me/library`.
     pub async fn save_library_uris(&self, uris: &[String]) -> Result<usize> {
         let mut calls = 0usize;
@@ -1661,11 +1766,19 @@ impl SpotifyClient {
 }
 
 #[derive(Debug, Deserialize)]
-struct StreamingHistoryEntry {
-    spotify_track_uri: Option<String>,
-    ms_played: Option<i64>,
-    reason_end: Option<String>,
-    ts: Option<String>,
+pub struct StreamingHistoryEntry {
+    pub spotify_track_uri: Option<String>,
+    #[serde(alias = "msPlayed")]
+    pub ms_played: Option<i64>,
+    pub reason_end: Option<String>,
+    #[serde(alias = "endTime")]
+    pub ts: Option<String>,
+    #[serde(rename = "artistName")]
+    pub artist: Option<String>,
+    #[serde(rename = "trackName")]
+    pub title: Option<String>,
+    #[serde(skip)]
+    pub duration_ms: Option<u32>,
 }
 
 #[derive(Debug, Default)]
@@ -1677,19 +1790,22 @@ struct TrackHistoryAcc {
     last_played_at: Option<String>,
 }
 
-/// Parses a GDPR Spotify Extended Streaming History (`Streaming_History_Audio_*.json`) array
-/// into deterministic per-track play and skip statistics sorted by `track_id`.
-///
-/// An event counts as a play when `ms_played >= 30_000` and as a skip when
-/// `reason_end == "fwdbtn"` or `ms_played < 30_000`.
-pub fn parse_streaming_history_json(raw_json: &str) -> Result<Vec<StreamingTrackStats>> {
-    let entries: Vec<StreamingHistoryEntry> = serde_json::from_str(raw_json).map_err(|err| {
+/// Parse a single Extended or Account Data export before cross-file reconciliation.
+pub fn parse_history_events(raw_json: &str) -> Result<Vec<StreamingHistoryEntry>> {
+    serde_json::from_str(raw_json).map_err(|err| {
         SpotiError::new(
             ErrorCode::EBadArg,
             format!("invalid streaming history JSON: {err}"),
         )
-    })?;
+    })
+}
 
+/// Standalone Extended export with embedded track URIs.
+pub fn parse_streaming_history_json(raw_json: &str) -> Result<Vec<StreamingTrackStats>> {
+    Ok(history_statistics(parse_history_events(raw_json)?))
+}
+
+pub fn history_statistics(entries: Vec<StreamingHistoryEntry>) -> Vec<StreamingTrackStats> {
     let mut by_track: BTreeMap<String, TrackHistoryAcc> = BTreeMap::new();
 
     for entry in entries {
@@ -1704,9 +1820,15 @@ pub fn parse_streaming_history_json(raw_json: &str) -> Result<Vec<StreamingTrack
         };
 
         let ms_played = u64::try_from(entry.ms_played.unwrap_or(0).max(0)).unwrap_or(0);
-        let is_play = ms_played >= STREAMING_PLAY_THRESHOLD_MS;
-        let is_skip = entry.reason_end.as_deref() == Some("fwdbtn")
-            || ms_played < STREAMING_PLAY_THRESHOLD_MS;
+        let forwarded = entry.reason_end.as_deref() == Some("fwdbtn");
+        let completed = ms_played > 0
+            && !forwarded
+            && (entry.reason_end.as_deref() == Some("trackdone")
+                || entry
+                    .duration_ms
+                    .is_some_and(|d| d > 0 && ms_played >= (u64::from(d) * 9).div_ceil(10)));
+        let is_play = ms_played >= STREAMING_PLAY_THRESHOLD_MS || completed;
+        let is_skip = forwarded || !is_play;
 
         let acc = by_track
             .entry(track_id.to_owned())
@@ -1732,7 +1854,7 @@ pub fn parse_streaming_history_json(raw_json: &str) -> Result<Vec<StreamingTrack
         }
     }
 
-    let stats = by_track
+    by_track
         .into_iter()
         .map(|(track_id, acc)| {
             let skip_rate = if acc.events == 0 {
@@ -1749,9 +1871,7 @@ pub fn parse_streaming_history_json(raw_json: &str) -> Result<Vec<StreamingTrack
                 last_played_at: acc.last_played_at,
             }
         })
-        .collect();
-
-    Ok(stats)
+        .collect()
 }
 
 /// `ReccoBeats` audio-features client with its own request budget

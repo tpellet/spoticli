@@ -492,11 +492,26 @@ async fn external_snapshot_conflict_aborts_before_remote_mutation_and_records_pa
         !observed.is_empty(),
         "plan apply must fetch the live playlist snapshot"
     );
+    // Items pages carry no snapshot_id on Spotify, so the guard reads the playlist snapshot
+    // before and after paging and compares the two.
+    let targets: Vec<&str> = observed
+        .iter()
+        .map(|request| request.target.as_str())
+        .collect();
+    assert_eq!(
+        targets,
+        [
+            "/playlists/37i9SNAPSHOTCHAOS001?fields=snapshot_id",
+            "/playlists/37i9SNAPSHOTCHAOS001/items?limit=100&offset=0",
+            "/playlists/37i9SNAPSHOTCHAOS001?fields=snapshot_id",
+        ],
+        "snapshot check must issue only the expected GET requests: {observed:?}"
+    );
     assert!(
-        observed.iter().all(|request| request.method == "GET"
-            && request.target == "/playlists/37i9SNAPSHOTCHAOS001/items?limit=50&offset=0"
-            && request.body.is_empty()),
-        "snapshot check must issue only the expected GET request: {observed:?}"
+        observed
+            .iter()
+            .all(|request| request.method == "GET" && request.body.is_empty()),
+        "snapshot check must only read: {observed:?}"
     );
     assert!(
         observed

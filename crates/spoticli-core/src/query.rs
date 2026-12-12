@@ -1,5 +1,5 @@
 use crate::error::{ErrorCode, Result, SpotiError};
-use crate::model::OccurrenceRow;
+use crate::model::{AudioFeatures, OccurrenceRow};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CompareOp {
@@ -315,6 +315,18 @@ fn parse_finite_f64(raw: &str) -> Option<f64> {
     raw.parse::<f64>().ok().filter(|v| v.is_finite())
 }
 
+fn extra_feature(field: &str) -> bool {
+    matches!(field, "danceability" | "instrumentalness" | "acousticness")
+}
+
+fn numeric_field(field: &str) -> bool {
+    extra_feature(field)
+        || matches!(
+            field,
+            "year" | "bpm" | "tempo" | "energy" | "valence" | "plays" | "skip_rate" | "n_pl"
+        )
+}
+
 fn parse_atom(atom: &str) -> Result<Predicate> {
     if let Some((field, rhs)) = atom.split_once(':') {
         let lower = field.to_ascii_lowercase();
@@ -375,10 +387,7 @@ fn parse_atom(atom: &str) -> Result<Predicate> {
                 iso: rhs.to_owned(),
             });
         }
-        if matches!(
-            lower.as_str(),
-            "year" | "bpm" | "tempo" | "energy" | "valence" | "plays" | "skip_rate" | "n_pl"
-        ) {
+        if numeric_field(&lower) {
             let val = parse_finite_f64(rhs).ok_or_else(|| {
                 SpotiError::new(
                     ErrorCode::EBadArg,
@@ -412,11 +421,13 @@ fn parse_atom(atom: &str) -> Result<Predicate> {
 
     if let Some((field, rhs)) = atom.split_once(':') {
         let lower = field.to_ascii_lowercase();
-        if matches!(
-            lower.as_str(),
-            "year" | "bpm" | "tempo" | "energy" | "valence" | "plays" | "n_pl"
-        ) && let Ok(val) = rhs.parse::<f64>()
-        {
+        if numeric_field(&lower) {
+            let val = parse_finite_f64(rhs).ok_or_else(|| {
+                SpotiError::new(
+                    ErrorCode::EBadArg,
+                    format!("expected finite number for {lower}"),
+                )
+            })?;
             return Ok(Predicate::NumericCompare {
                 field: lower,
                 op: CompareOp::Eq,
@@ -473,25 +484,53 @@ fn eval_cmp(lhs: f64, op: CompareOp, rhs: f64) -> EvalTri {
 }
 
 impl Expr {
+    pub fn needs_audio_features(&self) -> bool {
+        match self {
+            Self::Pred(
+                Predicate::NumericCompare { field, .. } | Predicate::NumericRange { field, .. },
+            ) => extra_feature(field),
+            Self::And(items) | Self::Or(items) => items.iter().any(Self::needs_audio_features),
+            Self::Not(inner) => inner.needs_audio_features(),
+            _ => false,
+        }
+    }
+
     pub fn evaluate<F>(&self, row: &OccurrenceRow, in_source: &F) -> EvalTri
+    where
+        F: Fn(&OccurrenceRow, &str) -> EvalTri,
+    {
+        self.evaluate_with_audio(row, in_source, None)
+    }
+
+    pub fn evaluate_with_audio<F>(
+        &self,
+        row: &OccurrenceRow,
+        in_source: &F,
+        audio: Option<&AudioFeatures>,
+    ) -> EvalTri
     where
         F: Fn(&OccurrenceRow, &str) -> EvalTri,
     {
         match self {
             Self::MatchAll => EvalTri::True,
-            Self::Not(inner) => inner.evaluate(row, in_source).not(),
+            Self::Not(inner) => inner.evaluate_with_audio(row, in_source, audio).not(),
             Self::And(items) => items.iter().fold(EvalTri::True, |acc, item| {
-                acc.and(item.evaluate(row, in_source))
+                acc.and(item.evaluate_with_audio(row, in_source, audio))
             }),
             Self::Or(items) => items.iter().fold(EvalTri::False, |acc, item| {
-                acc.or(item.evaluate(row, in_source))
+                acc.or(item.evaluate_with_audio(row, in_source, audio))
             }),
-            Self::Pred(pred) => eval_pred(pred, row, in_source),
+            Self::Pred(pred) => eval_pred(pred, row, in_source, audio),
         }
     }
 }
 
-fn eval_pred<F>(pred: &Predicate, row: &OccurrenceRow, in_source: &F) -> EvalTri
+fn eval_pred<F>(
+    pred: &Predicate,
+    row: &OccurrenceRow,
+    in_source: &F,
+    audio: Option<&AudioFeatures>,
+) -> EvalTri
 where
     F: Fn(&OccurrenceRow, &str) -> EvalTri,
 {
@@ -551,11 +590,11 @@ where
             }
         }
         Predicate::NumericCompare { field, op, value } => {
-            let num = extract_numeric(row, field);
+            let num = extract_numeric(row, field, audio);
             num.map_or(EvalTri::Unknown, |lhs| eval_cmp(lhs, *op, *value))
         }
         Predicate::NumericRange { field, low, high } => {
-            let num = extract_numeric(row, field);
+            let num = extract_numeric(row, field, audio);
             num.map_or(EvalTri::Unknown, |lhs| {
                 if lhs >= *low && lhs <= *high {
                     EvalTri::True
@@ -622,12 +661,15 @@ fn normalize_isrc(raw: &str) -> String {
         .collect()
 }
 
-fn extract_numeric(row: &OccurrenceRow, field: &str) -> Option<f64> {
+fn extract_numeric(row: &OccurrenceRow, field: &str, audio: Option<&AudioFeatures>) -> Option<f64> {
     match field {
         "year" => row.year.map(f64::from),
         "bpm" | "tempo" => row.bpm,
         "energy" => row.energy,
         "valence" => row.valence,
+        "danceability" => audio?.danceability,
+        "instrumentalness" => audio?.instrumentalness,
+        "acousticness" => audio?.acousticness,
         "plays" => Some(f64::from(row.plays)),
         "skip_rate" => row.skip_rate,
         "n_pl" => Some(row.playlist_count as f64),

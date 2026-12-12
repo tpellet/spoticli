@@ -777,7 +777,7 @@ fn history_import_filters_play_statistics_and_exports_valid_toon_archive() {
             "ts": "2025-02-04T00:00:00Z",
             "spotify_track_uri": "spotify:track:history-b",
             "ms_played": 5_000,
-            "reason_end": "trackdone"
+            "reason_end": "fwdbtn"
         },
         {
             "ts": "2025-02-05T00:00:00Z",

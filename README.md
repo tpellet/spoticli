@@ -72,7 +72,7 @@ cargo build --release
 cargo test --workspace
 ```
 
-### Zero-Arg Orientation (~131 Words / ~290 Tokens, Zero Disk/Network IO)
+### Zero-Arg Orientation (Zero Disk/Network IO)
 
 ```bash
 spoticli
@@ -89,10 +89,23 @@ Cluster:  cluster <src|c:N> [--k N] [--seeds ...] [--assign occ=g] [--label g=na
 Build:    create <name> [--from <src>], add <src> --to <pl>, move <occ...> --from <pl> --to <pl>, rename <pl> <name>
 Edit:     dedupe <pl>, rm <occ...> --from <pl>, sort <pl> --by bpm|year|title|artist|added|arc
 Cleanup:  unfollow <pl...> [--orphans forbid|liked|allow]
+Library:  set import <file> --save-as s:name, save-album <uri...>, unlike <src>
 Plans:    plan {ls|show|check|apply}, run {ls|show|resume|undo}
 Diag:     auth status, doctor, capabilities, introspect [cmd], spoticli robot-docs [guide|commands|query|selectors|cluster|tx|schemas|errors|api-2026|recipes]
 Formats:  auto-TOON when piped, human on TTY; --json | --robot-format toon|json|jsonl|compact|human
 ```
+
+### Ordered selections and library changes
+
+Import a UTF-8 file with one track URI per line. Use `#` for optional comments. Check the counts and rejected URIs before compiling a playlist.
+
+```bash
+spoticli set import focus.txt --save-as s:focus --provenance "Focus pilot"
+spoticli create Focus --from s:focus
+spoticli select s:focus --where 'instrumentalness:>=0.8 acousticness:>0.55 danceability:<0.5'
+```
+
+Use `history import <files...>` with all Extended and Account data exports together. Use `sync --full` to populate release identities for an older mirror. Apply and verify any `save-album spotify:album:ID` or playlist additions before compiling `unlike s:focus`. Each unlike needs an exact track URI in a surviving owned playlist or verified saved release. Review each digest separately. Undo restores likes before a dependent album can be removed.
 
 ### Typical Agentic Library Reorganization Loop
 

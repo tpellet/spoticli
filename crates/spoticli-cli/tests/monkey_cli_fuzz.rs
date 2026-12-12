@@ -890,15 +890,15 @@ fn introspect_returns_real_command_schemas_aliases_and_all_21_error_codes() {
         .expect("candidates array");
     assert!(!candidates.is_empty(), "expected non-empty candidates");
 
-    // 5. introspect (no arg) -> all 29 commands and all 21 ErrorCodes with exit codes
+    // 5. introspect (no arg) -> all 32 commands and all 21 ErrorCodes with exit codes
     let all_out = run_from_iter(["spoticli", "--db", db_s, "--json", "introspect"]);
     assert_eq!(all_out.exit_code, 0, "stderr: {}", all_out.stderr);
     let all_val: Value = serde_json::from_str(&all_out.stdout).expect("introspect all json");
     let commands = all_val["data"]["commands"].as_array().expect("commands");
     assert_eq!(
         commands.len(),
-        29,
-        "expected 29 commands, got {}",
+        32,
+        "expected 32 commands, got {}",
         commands.len()
     );
     let error_codes = all_val["data"]["error_codes"]
