@@ -1915,6 +1915,7 @@ async fn keep_unplayable_import_preserves_create_and_add_wire_order() {
         file.to_str().unwrap(),
         "--save-as",
         "s:archive",
+        "--offline",
     ];
     assert_eq!(call(&args)["data"]["accepted"], 2);
     args.push("--keep-unplayable");

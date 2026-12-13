@@ -89,7 +89,7 @@ Cluster:  cluster <src|c:N> [--k N] [--seeds ...] [--assign occ=g] [--label g=na
 Build:    create <name> [--from <src>], add <src> --to <pl>, move <occ...> --from <pl> --to <pl>, rename <pl> <name>
 Edit:     dedupe <pl>, rm <occ...> --from <pl>, sort <pl> --by bpm|year|title|artist|added|arc
 Cleanup:  unfollow <pl...> [--orphans forbid|liked|allow]
-Library:  set import <file> --save-as s:name, save-album <uri...>, unlike <src>
+Library:  set import <file> --save-as s:name [--offline], save-album <uri...>, unlike <src>
 Plans:    plan {ls|show|check|apply}, run {ls|show|resume|undo}
 Diag:     auth status, doctor, capabilities, introspect [cmd], spoticli robot-docs [guide|commands|query|selectors|cluster|tx|schemas|errors|api-2026|recipes]
 Formats:  auto-TOON when piped, human on TTY; --json | --robot-format toon|json|jsonl|compact|human
@@ -97,10 +97,15 @@ Formats:  auto-TOON when piped, human on TTY; --json | --robot-format toon|json|
 
 ### Ordered selections and library changes
 
-Import a UTF-8 file with one track URI per line. Use `#` for optional comments. Check the counts and rejected URIs before compiling a playlist. For an archive, add `--keep-unplayable` to retain known greyed-out tracks in order. The report still lists them. Both `create --from` and `add` send retained URIs.
+Import a UTF-8 file with one `spotify:track:` URI per line. Use `#` for optional comments. The first occurrence of each URI determines its position. By default, `set import` looks up missing tracks in the Spotify catalog and caches their metadata locally. It leaves playlists and Liked Songs unchanged. Use `--offline` to import only tracks already in the mirror.
+
+Before fetching, the CLI prints the estimated cost to stderr. Each [batch](https://developer.spotify.com/personal/documentation/web-api/reference/get-several-tracks) holds up to 100 distinct missing IDs. For 50 new IDs, budget one request and 50 catalog units. A quota refusal leaves the previous set intact.
+
+Review `fetched` for newly cached URIs and `absent` for unresolved ones. Known greyed-out tracks appear in `unplayable` even if newly fetched. Use `--keep-unplayable` to retain them for `create --from` and `add`.
 
 ```bash
 spoticli set import focus.txt --save-as s:focus --provenance "Focus pilot"
+spoticli set import archive.txt --save-as s:archive --offline --keep-unplayable
 spoticli create Focus --from s:focus
 spoticli select s:focus --where 'instrumentalness:>=0.8 acousticness:>0.55 danceability:<0.5'
 ```

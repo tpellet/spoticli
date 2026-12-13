@@ -142,6 +142,9 @@ upstream_limits! {
     ARTISTS_BATCH_LIMIT: usize = 50, "spotify", Documented,
         "Maximum IDs per GET /artists request. Available again on the Personal tier since 2026-12-08; each ID costs one quota unit.",
         "https://developer.spotify.com/personal/documentation/web-api/references/changes/december-2026";
+    TRACKS_BATCH_LIMIT: usize = 100, "spotify", Documented,
+        "Maximum IDs per GET /tracks request. Each ID costs one catalog unit.",
+        "https://developer.spotify.com/personal/documentation/web-api/reference/get-several-tracks";
     CATALOG_SEARCH_DEV_LIMIT: usize = 10, "spotify", Documented,
         "Maximum `limit` of GET /search since February 2026.",
         "https://developer.spotify.com/personal/documentation/web-api/references/changes/february-2026";

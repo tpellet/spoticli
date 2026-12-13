@@ -23,7 +23,8 @@ In agentic workflows, previewing a handful of tracks must never silently shrink 
 - Every response envelope explicitly reports both `meta.selected` and `meta.shown`.
 
 ### Storage, Mirror Pruning & FTS5 Consistency (`spoticli-store`)
-- `set import <file> --save-as s:<name> [--provenance <text>] [--keep-unplayable]` reads one track URI per line, ignores blank lines and text after `#`, and reports duplicate, missing and unplayable URIs separately. The flag includes known unplayable tracks in the accepted count and ordered set for `create` and `add`. They remain in the unplayable report. Invalid or entirely ineligible input leaves the old set intact. Saved selections preserve `added_at` when available.
+- `set import <file> --save-as s:<name> [--provenance <text>] [--keep-unplayable] [--offline]` validates every URI before spending quota. It ignores blank lines and text after `#`, keeps first occurrences in order, and resolves distinct mirror misses through `GET /tracks?ids=`. Offline imports skip that lookup. Only an exact ID and URI match is cached. Null results and relinked substitutes leave the requested URI in `absent`. The report lists newly cached URIs in `fetched`, repeated URIs in `duplicates` and known unplayable URIs in `unplayable`. Only `--keep-unplayable` retains greyed-out tracks in the selection.
+- All catalog reads finish before the transaction that writes tracks, the search index, artist credits, release information and the ordered set. Import never adds occurrences or likes. A failed batch, quota refusal, malformed manifest or entirely ineligible selection leaves the old set intact. The independent quota ledger retains charges for attempted requests. Saved selections preserve `added_at` when available.
 - Opening an existing mirror adds `track_releases`, `saved_albums`, `album_homes` and the nullable set member date. Playlist and liked-track payloads supply album ID, album type, release track count, disc number, track number and duration. Use `sync --full` to backfill unchanged playlists. There are no per-track requests.
 - `select` and `items` read danceability, acousticness and instrumentalness from `audio_features` for comparisons and ranges. Absent values evaluate to Unknown, including under negation.
 - **Persisted Clusters & Mirror Metadata**: `cluster_runs` stores serialized `ClusterRun` payloads keyed by monotonic `run_id` (`id_sequences` prefix `c`), and `cluster_members` stores indexed `(run_id, grp, ord)` rows so `c:<run>` and `c:<run>.<group>` act as first-class sources and `in:` targets across `items`, `select`, `find`, `cluster`, `split`, `create --from`, and `add`. `mirror_meta` records mirror-level markers (such as streaming-history import state).
@@ -73,6 +74,7 @@ Spotify counts requests in a rolling 30-second window and, on the Personal tier,
 
 Other rules of the HTTP layer:
 
+- **Catalog import.** The [December Personal-tier changes](https://developer.spotify.com/personal/documentation/web-api/references/changes/december-2026) restored batch track lookup. `set import` uses the same patient client, quota gate and pacer as sync. It prints the estimate to stderr before fetching. The full import must fit both catalog and total caps. Cached and offline imports skip authentication and report zero requests and a null estimate.
 - **Fewer requests.** `sync` skips playlists whose `snapshot_id` is unchanged. `enrich` fetches artists in batches of 50 with `GET /artists?ids=`; the first batch is a probe of 20 artists, and when it returns no genre the phase stops and `mirror_meta.genres_unavailable` keeps later runs from asking again until `enrich --recheck-genres`. A `403` or `404` on the batch endpoint stops the genre phase with `W_ARTIST_BATCH_UNAVAILABLE`; `enrich` never falls back to one request per artist.
 - **Transient failures.** A `5xx` answer or a dropped connection is retried only for reads and idempotent writes (library save/remove, playlist details). Adds, deletes, reorders, and creates are never resent by the HTTP layer: a lost response can hide an applied change, so the run ledger verifies the remote state and `run resume` continues from there.
 - **Proactive & Mid-Run 401 Token Refresh**: `auth::live_session` proactively refreshes stored OAuth tokens within 60 s of expiry and wires a `TokenRefresher` closure onto `SpotifyClient`. If an access token expires mid-run (e.g. during a long `sync`, `enrich`, or `plan apply`), `SpotifyClient::send_with_backoff` catches HTTP `401`, serializes one refresh under `refresh_lock`, saves any rotated refresh token atomically to `auth.json` (mode `0600`), updates the shared bearer token, and retries the request once cleanly.
@@ -109,7 +111,7 @@ The evidence behind the chosen Spotify numbers is one live run on 2026-12-09: a 
 | Constant | Value | Status | What it is | Source |
 |---|---|---|---|---|
 | `DAILY_WINDOW_SECS` | 86,400 | chosen | Period of the ledger; the 2026-12-09 block lasted 86,331 s | [rate limits, Personal](https://developer.spotify.com/personal/documentation/web-api/concepts/rate-limits-personal) |
-| `SPOTIFY_DAILY_CAP_CATALOG` | 300 | chosen | Catalog items (artists by ID) per rolling 24 h, one unit per ID; half of the 601 lookups that ended in the block | same |
+| `SPOTIFY_DAILY_CAP_CATALOG` | 300 | chosen | Artist and track IDs per rolling 24 h, one unit per requested ID including unavailable results | same |
 | `SPOTIFY_DAILY_CAP_READ` | 600 | chosen | Library and playlist read requests per rolling 24 h; kept at the total cap, since the 2026-12-12 block came after 622 reads and 184 writes | same |
 | `SPOTIFY_DAILY_CAP_WRITE` | 300 | chosen | `POST`, `PUT`, and `DELETE` requests per rolling 24 h; no evidence exists for writes | same |
 | `SPOTIFY_DAILY_CAP_TOTAL` | 600 | chosen | All units per rolling 24 h; 75% of the 806 requests (18 minutes, no other traffic in the previous 24 h) after which Spotify answered `QUOTA_EXCEEDED` on 2026-12-12, with a `Retry-After` ending 24 h after the first of them | same |
@@ -126,6 +128,7 @@ The evidence behind the chosen Spotify numbers is one live run on 2026-12-09: a 
 | `PLAYLIST_MAX_ITEMS` | 10,000 | observed | Largest playlist Spotify accepts; the Web API docs state no cap | [community thread](https://community.spotify.com/t5/Spotify-for-Developers/Hard-limit-on-playlist-changes/m-p/5822415) |
 | `LIBRARY_URIS_BATCH_LIMIT` | 40 | documented | Maximum URIs per `PUT` or `DELETE /me/library` | [Personal OpenAPI spec](https://developer.spotify.com/reference/web-api/open-api-schema-personal.yaml) |
 | `ARTISTS_BATCH_LIMIT` | 50 | documented | Maximum IDs per `GET /artists`; each ID costs one quota unit | [December 2026 changes](https://developer.spotify.com/personal/documentation/web-api/references/changes/december-2026) |
+| `TRACKS_BATCH_LIMIT` | 100 | documented | Maximum IDs per `GET /tracks`, one catalog unit per ID | [Get Several Tracks](https://developer.spotify.com/personal/documentation/web-api/reference/get-several-tracks) |
 | `CATALOG_SEARCH_DEV_LIMIT` | 10 | documented | Maximum `limit` of `GET /search` | [February 2026 changes](https://developer.spotify.com/personal/documentation/web-api/references/changes/february-2026) |
 | `RECCOBEATS_BATCH_LIMIT` | 40 | observed | Track IDs per `GET /audio-features`; 737 batches of 40 were accepted on 2026-12-09 | [ReccoBeats audio features](https://reccobeats.com/docs/apis/get-audio-features) |
 
@@ -148,7 +151,7 @@ The evidence behind the chosen Spotify numbers is one live run on 2026-12-09: a 
 | Spotify Accounts (`/api/token`) | Rate limit of the token endpoint | Not stated | [refresh tokens](https://developer.spotify.com/personal/documentation/web-api/concepts/refresh-tokens) |
 | ReccoBeats | Every limit | Limits are "configured internally"; a `429` carries `Retry-After` | [ReccoBeats rate limiting](https://reccobeats.com/docs/documentation/rate-limiting) |
 
-The quota ledger counts every Web API request of `sync`, `enrich`, `plan apply`, and `run resume`. It does not count requests to the Accounts service (login, token refresh) or the single `GET /me` of `spoticli auth login`. Other apps of the same developer account draw on the same Spotify quota and are invisible to the ledger.
+The quota ledger counts every Web API request of `sync`, `enrich`, `set import`, `plan apply`, and `run resume`. It does not count requests to the Accounts service (login, token refresh) or the single `GET /me` of `spoticli auth login`. Other apps of the same developer account draw on the same Spotify quota and are invisible to the ledger.
 
 ### Documented Spotify facts that need no constant
 

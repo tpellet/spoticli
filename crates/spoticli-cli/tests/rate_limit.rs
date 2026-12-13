@@ -4,6 +4,7 @@
 //! and every run uses its own temporary mirror and auth file.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
@@ -155,6 +156,36 @@ impl Mock {
                 ok(json!({}))
             }
             ("GET", "/v1/recco/audio-features") => ok(json!({"content": self.features})),
+            ("GET", "/v1/tracks") => {
+                let ids: Vec<_> = query_value("ids").unwrap_or_default().split(',').collect();
+                if ids.len() > 100 || ids.contains(&"") {
+                    return (400, None, json!({"error":"invalid track batch"}));
+                }
+                if ids.contains(&"blocked") {
+                    return (429, Some(3600), Scripted::quota_exceeded(3600).body);
+                }
+                if ids.contains(&"retry") && self.count("GET", "/v1/tracks?ids=") == 1 {
+                    return (429, Some(0), Scripted::rate_limited(0).body);
+                }
+                let tracks: Vec<_> = ids
+                    .into_iter()
+                    .map(|id| {
+                        if id == "unknown" {
+                            return Value::Null;
+                        }
+                        let id = if id == "relinked" { "alternative" } else { id };
+                        json!({
+                            "id":id, "uri":format!("spotify:track:{id}"), "type":"track",
+                            "name":format!("Discovery {id}"), "is_playable":id != "grey",
+                            "artists":[{"id":"lead","name":"First"},{"id":"guest","name":"Second"}],
+                            "album":{"id":"record","name":"Signals","release_date":"2025-08-04",
+                                "album_type":"album","total_tracks":10},
+                            "disc_number":1,"track_number":3,"external_ids":{"isrc":"FRABC2500123"}
+                        })
+                    })
+                    .collect();
+                ok(json!({"tracks":tracks}))
+            }
             ("POST", "/v1/accounts/api/token") => ok(json!({
                 "access_token": "AT_refreshed",
                 "token_type": "Bearer",
@@ -814,11 +845,14 @@ async fn ordered_set_import_feeds_create_and_add_without_remote_writes() {
             "s:m",
             "--provenance",
             "review",
+            "--offline",
         ])
     };
     std::fs::write(&file, "# first\nspotify:track:trk_x_002 # intro\n\nspotify:track:trk_x_001\nspotify:track:absent\nspotify:track:trk_x_002\nspotify:track:trk_x_000\n").unwrap();
     let data = import().data();
     assert_eq!(data["accepted"], 2);
+    assert_eq!(data["fetched"], json!([]));
+    assert_eq!(data["spotify_requests"], 0);
     assert_eq!(data["duplicates"], json!(["spotify:track:trk_x_002"]));
     assert_eq!(data["unplayable"], json!(["spotify:track:trk_x_001"]));
     assert_eq!(data["absent"], json!(["spotify:track:absent"]));
@@ -836,6 +870,212 @@ async fn ordered_set_import_feeds_create_and_add_without_remote_writes() {
         expected
     );
     assert_eq!(server.lock().log.len(), before);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn set_import_resolves_only_missing_ids_and_preserves_create_order() {
+    let server = spawn_mock(Mock::with_artists("x", 1, 1)).await;
+    let db = unique_test_db("catalog_manifest");
+    let call = |args: &[&str]| run(&db, &server, args);
+    call(&["sync"]).data();
+    let before = server.lock().log.len();
+    let read_units = ledger_units(&db, "read");
+    let file = db.with_extension("txt");
+    let import = [
+        "set",
+        "import",
+        file.to_str().unwrap(),
+        "--save-as",
+        "s:mix",
+    ];
+    std::fs::write(
+        &file,
+        concat!(
+            "spotify:track:newB # opener\nspotify:track:unknown\nspotify:track:trk_x_000\n",
+            "spotify:track:newB\nspotify:track:grey\nspotify:track:relinked\nspotify:track:newA\n"
+        ),
+    )
+    .unwrap();
+    let result = call(&import);
+    let data = result.data();
+    assert!(
+        result
+            .stderr
+            .contains("spoticli set import: 1 Spotify requests")
+    );
+    assert_eq!(data["accepted"], 3);
+    assert_eq!(
+        data["fetched"],
+        json!([
+            "spotify:track:newB",
+            "spotify:track:grey",
+            "spotify:track:newA"
+        ])
+    );
+    assert_eq!(
+        data["absent"],
+        json!(["spotify:track:unknown", "spotify:track:relinked"])
+    );
+    assert_eq!(data["unplayable"], json!(["spotify:track:grey"]));
+    assert_eq!(data["duplicates"], json!(["spotify:track:newB"]));
+    assert_eq!(
+        data["request_estimate"]["quota_24h"]["catalog"]["needed"],
+        5
+    );
+    assert_eq!(data["request_estimate"]["quota_24h"]["total"]["needed"], 5);
+    assert_eq!(data["spotify_requests"], 1);
+    assert_eq!(
+        server.lock().log[before].2,
+        "/v1/tracks?ids=newB,unknown,grey,relinked,newA"
+    );
+    assert_eq!(ledger_units(&db, "catalog"), 5);
+    assert_eq!(ledger_units(&db, "read"), read_units);
+    assert_eq!(ledger_units(&db, "write"), 0);
+    let plan = call(&["create", "Discoveries", "--from", "s:mix"]).data();
+    assert_eq!(
+        plan["steps"][1]["uris"],
+        json!([
+            "spotify:track:newB",
+            "spotify:track:trk_x_000",
+            "spotify:track:newA"
+        ])
+    );
+    let store = Store::open(&db).unwrap();
+    let rows = store.load_set("mix").unwrap();
+    assert_eq!(rows[0].title, "Discovery newB");
+    assert_eq!(rows[0].artist, "First, Second");
+    assert_eq!(rows[0].album, "Signals");
+    assert_eq!(rows[0].year, Some(2025));
+    assert_eq!(rows[0].isrc.as_deref(), Some("FRABC2500123"));
+    assert_eq!(rows[0].playable, Some(true));
+    assert_eq!(
+        store.track_release("newB").unwrap().unwrap().album_id,
+        "record"
+    );
+    assert_eq!(
+        store.pending_artist_lookups().unwrap(),
+        ["guest", "lead", "x_000"]
+    );
+    assert_eq!(store.fts_search_tracks("Discovery", 10).unwrap().len(), 3);
+    assert!(store.liked_track_set().unwrap().is_empty());
+    assert_eq!(store.track_playlist_counts().unwrap().len(), 1);
+    assert_eq!(store.list_playlists().unwrap().len(), 1);
+    std::fs::write(&file, "spotify:track:grey\nspotify:track:newA\n").unwrap();
+    let mut archive = import.to_vec();
+    archive.push("--keep-unplayable");
+    let cached = call(&archive).data();
+    assert_eq!(cached["accepted"], 2);
+    assert_eq!(cached["spotify_requests"], 0);
+    assert_eq!(store.load_set("mix").unwrap()[0].playable, Some(false));
+    assert_eq!(server.lock().log.len(), before + 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn set_import_preflights_both_caps_and_keeps_the_previous_selection() {
+    let server = spawn_mock(Mock::default()).await;
+    let db = unique_test_db("manifest_quota");
+    let file = db.with_extension("txt");
+    let import = |caps: &str| {
+        let mut cmd = spoticli(&db, &server.base_url);
+        cmd.env("SPOTICLI_SPOTIFY_DAILY_CAPS", caps).args([
+            "set",
+            "import",
+            file.to_str().unwrap(),
+            "--save-as",
+            "s:mix",
+        ]);
+        finish(cmd)
+    };
+    std::fs::write(&file, "spotify:track:new\nspotify:album:bad\n").unwrap();
+    assert_eq!(import("catalog=50").error()["code"], "E_BAD_ARG");
+    let mut manifest = String::new();
+    for n in 0..50 {
+        writeln!(manifest, "spotify:track:pick{n}").unwrap();
+    }
+    std::fs::write(&file, manifest).unwrap();
+    for caps in ["catalog=49", "total=49"] {
+        let stopped = import(caps);
+        assert_eq!(stopped.code, 6);
+        assert_eq!(stopped.error()["code"], "E_QUOTA");
+        assert!(Store::open(&db).unwrap().load_set("mix").is_err());
+    }
+    assert!(server.lock().log.is_empty());
+    let saved = import("catalog=50,total=50").data();
+    assert_eq!(saved["accepted"], 50);
+    assert_eq!(saved["spotify_requests"], 1);
+    assert_eq!(ledger_units(&db, "catalog"), 50);
+    std::fs::write(&file, "spotify:track:pick1\nspotify:track:other\n").unwrap();
+    let stopped = import("catalog=50");
+    assert_eq!(stopped.error()["code"], "E_QUOTA");
+    assert!(stopped.error()["retry_after_s"].as_u64().unwrap() > 0);
+    assert_eq!(server.lock().log.len(), 1);
+    assert_eq!(Store::open(&db).unwrap().load_set("mix").unwrap().len(), 50);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn set_import_rechecks_quota_on_rate_limit_retry() {
+    for (cap, expected_requests) in [("catalog=2", 1), ("catalog=4", 2)] {
+        let server = spawn_mock(Mock::default()).await;
+        let db = unique_test_db("manifest_retry");
+        let file = db.with_extension("txt");
+        std::fs::write(&file, "spotify:track:retry\nspotify:track:next").unwrap();
+        let mut cmd = spoticli(&db, &server.base_url);
+        cmd.env("SPOTICLI_SPOTIFY_DAILY_CAPS", cap).args([
+            "set",
+            "import",
+            file.to_str().unwrap(),
+            "--save-as",
+            "s:mix",
+        ]);
+        let result = finish(cmd);
+        if expected_requests == 1 {
+            assert_eq!(result.error()["code"], "E_QUOTA");
+            assert!(Store::open(&db).unwrap().load_set("mix").is_err());
+        } else {
+            assert_eq!(result.data()["spotify_requests"], 2);
+            assert_eq!(result.data()["accepted"], 2);
+        }
+        assert_eq!(server.lock().log.len(), expected_requests);
+        assert_eq!(ledger_units(&db, "catalog"), 2 * expected_requests as u64);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn set_import_second_batch_quota_error_preserves_set_and_charges_attempts() {
+    let server = spawn_mock(Mock::with_artists("old", 1, 1)).await;
+    let db = unique_test_db("manifest_second_batch");
+    let file = db.with_extension("txt");
+    let call = |args: &[&str]| run(&db, &server, args);
+    call(&["sync"]).data();
+    let args = [
+        "set",
+        "import",
+        file.to_str().unwrap(),
+        "--save-as",
+        "s:mix",
+    ];
+    std::fs::write(&file, "spotify:track:trk_old_000").unwrap();
+    call(&args).data();
+    let mut manifest = String::new();
+    for n in 0..100 {
+        writeln!(manifest, "spotify:track:id{n}").unwrap();
+    }
+    manifest.push_str("spotify:track:blocked\n");
+    std::fs::write(&file, manifest).unwrap();
+    let result = call(&args);
+    assert_eq!(result.error()["code"], "E_QUOTA");
+    assert!(
+        result
+            .stderr
+            .contains("spoticli set import: 2 Spotify requests")
+    );
+    assert_eq!(server.lock().count("GET", "/v1/tracks?ids="), 2);
+    assert_eq!(ledger_units(&db, "catalog"), 101);
+    let store = Store::open(&db).unwrap();
+    let rows = store.load_set("mix").unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].uri.as_deref(), Some("spotify:track:trk_old_000"));
+    assert!(store.fts_search_tracks("Discovery", 10).unwrap().is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

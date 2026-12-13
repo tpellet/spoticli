@@ -14,7 +14,8 @@ use spoticli_api::{
     PLAYLISTS_PAGE_LIMIT, QuotaBucket, QuotaGate, RECCOBEATS_BASE_URL, RECCOBEATS_BATCH_LIMIT,
     RateBlock, RateBlockHook, RateBlockKind, ReccoBeatsClient, RemoteItem,
     RemotePlaylistItemsOutcome, RemotePlaylistMeta, RequestBudget, RetryPolicy,
-    SAVED_TRACKS_PAGE_LIMIT, SpotifyClient, history_statistics, parse_history_events,
+    SAVED_TRACKS_PAGE_LIMIT, SpotifyClient, TRACKS_BATCH_LIMIT, history_statistics,
+    parse_history_events,
 };
 use spoticli_core::{
     CandidateMatch, Coverage, EnvelopeMeta, ErrorCode, NextStep, OccurrenceRow, OutputFormat,
@@ -27,7 +28,7 @@ use spoticli_graph::{
     sequence_energy_arc,
 };
 use spoticli_search::{SearchMode, build_pack, hybrid_search};
-use spoticli_store::{IngestItem, SelectRequest, Store};
+use spoticli_store::{ArtistCredits, CatalogTrack, IngestItem, SelectRequest, Store};
 use spoticli_tx::{
     CompiledPlan, OrphanPolicy, PlanStep, RemotePort, RunRecord, RunStatus, StepState,
     compile_add_items_plan, compile_create_playlist_plan, compile_lis_sort_plan,
@@ -571,7 +572,7 @@ pub enum RunCmd {
 
 #[derive(Debug, Subcommand)]
 pub enum SetCmd {
-    /// Import ordered Spotify track URIs, ignoring blank lines and # comments
+    /// Import ordered track URIs, fetching missing metadata from the catalog by default
     Import {
         file: PathBuf,
         #[arg(long)]
@@ -581,6 +582,9 @@ pub enum SetCmd {
         /// Keep known unplayable tracks in their original positions for archiving
         #[arg(long)]
         keep_unplayable: bool,
+        /// Use only mirrored tracks and report unknown URIs as absent without network access
+        #[arg(long)]
+        offline: bool,
     },
 }
 
@@ -801,6 +805,11 @@ fn examples_for_command(cmd: &str) -> Vec<String> {
         "select" => vec![
             "spoticli select p:37i9 --where \"bpm:120..132\" --save-as s:house".to_owned(),
             "spoticli select liked --where \"tag:jazz\" --take 50 --save-as s:jazz50".to_owned(),
+        ],
+        "set" => vec![
+            "spoticli set import discoveries.txt --save-as s:discoveries".to_owned(),
+            "spoticli set import archive.txt --save-as s:archive --offline --keep-unplayable"
+                .to_owned(),
         ],
         "find" => vec![
             "spoticli find \"french house\"".to_owned(),
@@ -2409,12 +2418,12 @@ fn track_releases(items: &[RemoteItem]) -> Vec<spoticli_core::model::TrackReleas
         .collect()
 }
 
-/// `(track_id, artist_ids)` pairs for real tracks that carry artist IDs.
-fn artist_links(items: &[RemoteItem]) -> Vec<(String, Vec<String>)> {
+/// Credits in the order supplied by Spotify.
+fn artist_links(items: &[RemoteItem]) -> Vec<(String, ArtistCredits)> {
     items
         .iter()
-        .filter(|item| !item.artist_ids.is_empty())
-        .filter_map(|item| Some((item.track_id.clone()?, item.artist_ids.clone())))
+        .filter(|item| !item.artist_credits.is_empty())
+        .filter_map(|item| Some((item.track_id.clone()?, item.artist_credits.clone())))
         .collect()
 }
 
@@ -2458,6 +2467,51 @@ fn remote_to_ingest(item: RemoteItem) -> IngestItem {
         added_at: item.added_at,
         playable: item.playable,
     }
+}
+
+fn fetch_import_tracks(
+    cli: &Cli,
+    store: &Store,
+    ids: &[&str],
+) -> Result<(Vec<CatalogTrack>, Option<RequestEstimate>, u64)> {
+    if ids.is_empty() {
+        return Ok((Vec::new(), None, 0));
+    }
+    let budget = request_budget(SPOTIFY_BUDGET_ENV, RequestBudget::SPOTIFY)?;
+    let estimate = RequestEstimate::for_run(
+        store,
+        budget,
+        RequestNeed {
+            catalog_units: ids.len() as u64,
+            catalog_requests: ids.len().div_ceil(TRACKS_BATCH_LIMIT) as u64,
+            ..RequestNeed::default()
+        },
+    )?;
+    // A selection has no resumable partial state. Even an import larger than
+    // the entire daily budget must fail before the first request.
+    if let Some((bucket, line)) = estimate.quota_24h.iter().find(|(_, q)| q.needed > q.cap) {
+        return Err(SpotiError::new(
+            ErrorCode::EQuota,
+            format!("set import needs {} Spotify requests and {} {bucket} units, exceeding the daily cap of {}. No request sent", estimate.spotify_requests, line.needed, line.cap),
+        ).with_fix("Use smaller manifests or --offline"));
+    }
+    eprintln!("spoticli set import: {}", estimate.summary());
+    estimate.refuse_if_waiting_helps("set import")?;
+    let client = live_session(cli, store)?.client;
+    let mut fetched = Vec::with_capacity(ids.len());
+    block_on_async(async {
+        for batch in ids.chunks(TRACKS_BATCH_LIMIT) {
+            for mut track in client.get_tracks(batch).await? {
+                fetched.push(CatalogTrack {
+                    artists: std::mem::take(&mut track.artist_credits),
+                    release: track.release.take(),
+                    item: remote_to_ingest(track),
+                });
+            }
+        }
+        Ok::<_, SpotiError>(())
+    })??;
+    Ok((fetched, Some(estimate), client.requests_sent()))
 }
 
 fn read_input_file(path: &Path) -> Result<String> {
@@ -3600,6 +3654,7 @@ fn execute_command(cli: &Cli, format: OutputFormat, warnings: &[String]) -> Resu
                     save_as,
                     provenance,
                     keep_unplayable,
+                    offline,
                 },
         } => {
             let name = save_as.strip_prefix("s:").ok_or_else(|| {
@@ -3608,7 +3663,15 @@ fn execute_command(cli: &Cli, format: OutputFormat, warnings: &[String]) -> Resu
             let raw = read_input_file(file)?;
             let mut store = open_store(cli)?;
             let source = provenance.as_deref().unwrap_or("URI manifest");
-            let report = store.import_set(name, &raw, source, &utc_now_iso(), *keep_unplayable)?;
+            let manifest = store.prepare_set(name, &raw)?;
+            let ids = if *offline {
+                &[][..]
+            } else {
+                &manifest.missing_ids
+            };
+            let (fetched, estimate, requests) = fetch_import_tracks(cli, &store, ids)?;
+            let report =
+                store.import_set(manifest, &fetched, source, &utc_now_iso(), *keep_unplayable)?;
             let mut meta = simple_meta("set.imported", started);
             meta.set = Some(save_as.clone());
             meta.selected = Some(report.accepted);
@@ -3617,6 +3680,8 @@ fn execute_command(cli: &Cli, format: OutputFormat, warnings: &[String]) -> Resu
                     meta,
                     data: serde_json::json!({
                         "set": save_as, "provenance": source, "accepted": report.accepted,
+                        "fetched": report.fetched, "fetched_count": report.fetched.len(),
+                        "offline": offline, "request_estimate": estimate, "spotify_requests": requests,
                         "duplicates": report.duplicates, "absent": report.absent,
                         "unplayable": report.unplayable,
                         "keep_unplayable": keep_unplayable,

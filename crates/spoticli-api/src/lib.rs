@@ -15,7 +15,7 @@ pub use limits::{
     ARTISTS_BATCH_LIMIT, CATALOG_SEARCH_DEV_LIMIT, GENRE_PROBE_BATCH, LIBRARY_URIS_BATCH_LIMIT,
     PLAYLIST_ITEMS_READ_LIMIT, PLAYLIST_ITEMS_WRITE_LIMIT, PLAYLIST_MAX_ITEMS,
     PLAYLISTS_PAGE_LIMIT, QuotaBucket, RECCOBEATS_BATCH_LIMIT, SAVED_TRACKS_PAGE_LIMIT,
-    TOKEN_REFRESH_MARGIN_SECS,
+    TOKEN_REFRESH_MARGIN_SECS, TRACKS_BATCH_LIMIT,
 };
 
 pub const SPOTIFY_API_BASE_URL: &str = "https://api.spotify.com/v1";
@@ -775,6 +775,11 @@ struct SpotifyArtistsBatch {
     artists: Vec<Option<ArtistInfo>>,
 }
 
+#[derive(Debug, Deserialize)]
+struct SpotifyTracksBatch {
+    tracks: Vec<Option<SpotifyMediaObject>>,
+}
+
 /// Quota cost of one library or playlist read request.
 const READ: (QuotaBucket, u64) = (QuotaBucket::Read, 1);
 /// Quota cost of one write request.
@@ -812,8 +817,8 @@ pub struct RemoteItem {
     pub isrc: Option<String>,
     pub added_at: Option<String>,
     pub playable: Option<bool>,
-    /// Spotify artist IDs in credit order (empty for local files, episodes and unavailable slots).
-    pub artist_ids: Vec<String>,
+    /// Spotify artist IDs and names in credit order.
+    pub artist_credits: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -955,7 +960,7 @@ impl SpotifyPlaylistEntry {
                     isrc: None,
                     added_at,
                     playable: None,
-                    artist_ids: Vec::new(),
+                    artist_credits: Vec::new(),
                 }
             } else {
                 RemoteItem {
@@ -970,11 +975,18 @@ impl SpotifyPlaylistEntry {
                     isrc: None,
                     added_at,
                     playable: Some(false),
-                    artist_ids: Vec::new(),
+                    artist_credits: Vec::new(),
                 }
             };
         };
 
+        media.into_remote_item(added_at, entry_is_local)
+    }
+}
+
+impl SpotifyMediaObject {
+    fn into_remote_item(self, added_at: Option<String>, entry_is_local: bool) -> RemoteItem {
+        let media = self;
         let uri = media.uri.filter(|s| !s.is_empty());
         let is_local = entry_is_local
             || media.is_local.unwrap_or(false)
@@ -994,11 +1006,13 @@ impl SpotifyPlaylistEntry {
         let title = media.name.unwrap_or_default();
 
         let artists = media.artists.unwrap_or_default();
-        let artist_ids: Vec<String> = if kind == ItemKind::Track {
+        let artist_credits = if kind == ItemKind::Track {
             artists
                 .iter()
-                .filter_map(|a| a.id.clone())
-                .filter(|id| !id.is_empty())
+                .filter_map(|a| {
+                    let id = a.id.as_ref().filter(|id| !id.is_empty())?;
+                    Some((id.clone(), a.name.clone().unwrap_or_default()))
+                })
                 .collect()
         } else {
             Vec::new()
@@ -1076,7 +1090,7 @@ impl SpotifyPlaylistEntry {
             isrc,
             added_at,
             playable: media.is_playable,
-            artist_ids,
+            artist_credits,
         }
     }
 }
@@ -1200,6 +1214,46 @@ impl SpotifyClient {
             .map(|artist| (artist.id.clone(), artist))
             .collect();
         Ok(artist_ids.iter().map(|id| by_id.remove(id)).collect())
+    }
+
+    /// Resolve exact catalog IDs. A null slot or a relink to a different recording
+    /// cannot supply the URI the user requested. Never cache a substitute.
+    pub async fn get_tracks(&self, ids: &[&str]) -> Result<Vec<RemoteItem>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        if ids.len() > TRACKS_BATCH_LIMIT {
+            return Err(SpotiError::new(
+                ErrorCode::EBadArg,
+                format!("Spotify accepts at most {TRACKS_BATCH_LIMIT} track IDs per request"),
+            ));
+        }
+        let query = ids
+            .iter()
+            .map(|id| url_encode(id))
+            .collect::<Vec<_>>()
+            .join(",");
+        let url = format!("{}/tracks?ids={query}", self.base_url);
+        let quota = (QuotaBucket::Catalog, ids.len() as u64);
+        let response = self
+            .send_with_backoff("get tracks", quota, Replay::Safe, || self.http.get(&url))
+            .await?;
+        let batch: SpotifyTracksBatch = Self::decode_response(response).await?;
+        let mut by_id = BTreeMap::new();
+        for media in batch.tracks.into_iter().flatten() {
+            let item = media.into_remote_item(None, false);
+            if let Some(id) = &item.track_id
+                && item.kind == ItemKind::Track
+                && item
+                    .uri
+                    .as_deref()
+                    .and_then(|u| u.strip_prefix("spotify:track:"))
+                    == Some(id.as_str())
+            {
+                by_id.insert(id.clone(), item);
+            }
+        }
+        Ok(ids.iter().filter_map(|id| by_id.remove(*id)).collect())
     }
 
     /// Lists all playlists visible to the authenticated user via paginated `GET /me/playlists`.

@@ -18,9 +18,26 @@ fn database_error(err: impl std::fmt::Display) -> SpotiError {
 #[derive(Debug, Default, Serialize)]
 pub struct ImportReport {
     pub accepted: usize,
+    pub fetched: Vec<String>,
     pub duplicates: Vec<String>,
     pub absent: Vec<String>,
     pub unplayable: Vec<String>,
+}
+
+/// Parsed and checked before opening an HTTP session or a write transaction.
+pub struct SetManifest<'a> {
+    name: &'a str,
+    entries: Vec<(&'a str, &'a str)>,
+    pub missing_ids: Vec<&'a str>,
+    duplicates: Vec<String>,
+}
+
+pub type ArtistCredits = Vec<(String, String)>;
+
+pub struct CatalogTrack {
+    pub item: IngestItem,
+    pub artists: ArtistCredits,
+    pub release: Option<spoticli_core::model::TrackRelease>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -622,34 +639,13 @@ impl Store {
         Ok(())
     }
 
-    /// Replaces the credited artist IDs of each mirrored track (call after ingesting the tracks).
-    pub fn record_track_artists(&mut self, links: &[(String, Vec<String>)]) -> Result<()> {
-        let db_err = |err: rusqlite::Error| {
-            SpotiError::new(ErrorCode::EInternal, format!("track_artists: {err}"))
-        };
-        let tx = self.conn.transaction().map_err(db_err)?;
-        {
-            let mut clear = tx
-                .prepare_cached("DELETE FROM track_artists WHERE track_id = ?1")
-                .map_err(db_err)?;
-            let mut artist = tx
-                .prepare_cached("INSERT OR IGNORE INTO artists (id) VALUES (?1)")
-                .map_err(db_err)?;
-            let mut link = tx
-                .prepare_cached(
-                    "INSERT OR REPLACE INTO track_artists (track_id, artist_id, pos) VALUES (?1, ?2, ?3)",
-                )
-                .map_err(db_err)?;
-            for (track_id, artist_ids) in links {
-                clear.execute(params![track_id]).map_err(db_err)?;
-                for (pos, artist_id) in artist_ids.iter().enumerate() {
-                    artist.execute(params![artist_id]).map_err(db_err)?;
-                    link.execute(params![track_id, artist_id, pos as i64])
-                        .map_err(db_err)?;
-                }
-            }
+    /// Replaces credits without overwriting previously enriched artist metadata.
+    pub fn record_track_artists(&mut self, links: &[(String, ArtistCredits)]) -> Result<()> {
+        let tx = self.conn.transaction().map_err(database_error)?;
+        for (track_id, credits) in links {
+            record_credits_on(&tx, track_id, credits)?;
         }
-        tx.commit().map_err(db_err)
+        tx.commit().map_err(database_error)
     }
 
     /// Removes playlists the user no longer follows from the mirror (their views stay for audit,
@@ -1049,27 +1045,8 @@ impl Store {
         releases: &[spoticli_core::model::TrackRelease],
     ) -> Result<()> {
         let tx = self.conn.transaction().map_err(database_error)?;
-        {
-            let mut insert = tx
-                .prepare(
-                    "INSERT OR REPLACE INTO track_releases
-                 (track_id,album_id,album_type,total_tracks,disc_number,track_number,duration_ms)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7)",
-                )
-                .map_err(database_error)?;
-            for r in releases {
-                insert
-                    .execute(params![
-                        r.track_id,
-                        r.album_id,
-                        r.album_type,
-                        r.total_tracks,
-                        r.disc_number,
-                        r.track_number,
-                        r.duration_ms
-                    ])
-                    .map_err(database_error)?;
-            }
+        for release in releases {
+            record_release_on(&tx, release)?;
         }
         tx.commit().map_err(database_error)
     }
@@ -1781,28 +1758,23 @@ impl Store {
         }
     }
 
-    /// Validate and replace atomically. An empty or malformed manifest leaves the old set intact.
-    pub fn import_set(
-        &mut self,
-        name: &str,
-        manifest: &str,
-        provenance: &str,
-        created_at: &str,
-        keep_unplayable: bool,
-    ) -> Result<ImportReport> {
+    /// Validate the entire input before spending quota. Each distinct URI needs
+    /// at most one lookup, even if it occurs more than once in the file.
+    pub fn prepare_set<'a>(&self, name: &'a str, manifest: &'a str) -> Result<SetManifest<'a>> {
         if name.is_empty() || name.chars().any(char::is_whitespace) {
             return Err(SpotiError::new(ErrorCode::EBadArg, "expected s:<name>"));
         }
-        let tx = self.conn.transaction().map_err(database_error)?;
-        tx.execute(
-            "INSERT OR REPLACE INTO sets(name,source_desc,created_at) VALUES (?1,?2,?3)",
-            params![name, provenance, created_at],
-        )
-        .map_err(database_error)?;
-        tx.execute("DELETE FROM set_members WHERE set_name=?1", [name])
+        let mut known = self
+            .conn
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM tracks WHERE id=?1 AND uri=?2)")
             .map_err(database_error)?;
+        let mut parsed = SetManifest {
+            name,
+            entries: Vec::new(),
+            missing_ids: Vec::new(),
+            duplicates: Vec::new(),
+        };
         let mut seen = HashSet::new();
-        let mut report = ImportReport::default();
         for (line, raw) in manifest.lines().enumerate() {
             let uri = raw.split('#').next().unwrap_or_default().trim();
             if uri.is_empty() {
@@ -1817,9 +1789,59 @@ impl Store {
                 ));
             };
             if !seen.insert(uri) {
-                report.duplicates.push(uri.to_owned());
+                parsed.duplicates.push(uri.to_owned());
                 continue;
             }
+            parsed.entries.push((id, uri));
+            if !known
+                .query_row(params![id, uri], |r| r.get::<_, bool>(0))
+                .map_err(database_error)?
+            {
+                parsed.missing_ids.push(id);
+            }
+        }
+        Ok(parsed)
+    }
+
+    /// Commit the catalog cache and ordered selection together, after the last
+    /// network read. A failed or empty import leaves the previous set intact.
+    pub fn import_set(
+        &mut self,
+        manifest: SetManifest<'_>,
+        fetched: &[CatalogTrack],
+        provenance: &str,
+        created_at: &str,
+        keep_unplayable: bool,
+    ) -> Result<ImportReport> {
+        let name = manifest.name;
+        let mut report = ImportReport {
+            duplicates: manifest.duplicates,
+            ..ImportReport::default()
+        };
+        let tx = self.conn.transaction().map_err(database_error)?;
+        for track in fetched {
+            let item = &track.item;
+            let (Some(id), Some(uri)) = (&item.track_id, &item.uri) else {
+                return Err(SpotiError::new(
+                    ErrorCode::EInternal,
+                    "missing catalog identity",
+                ));
+            };
+            upsert_track_on(&tx, id, item)?;
+            record_credits_on(&tx, id, &track.artists)?;
+            if let Some(release) = &track.release {
+                record_release_on(&tx, release)?;
+            }
+            report.fetched.push(uri.clone());
+        }
+        tx.execute(
+            "INSERT OR REPLACE INTO sets(name,source_desc,created_at) VALUES (?1,?2,?3)",
+            params![name, provenance, created_at],
+        )
+        .map_err(database_error)?;
+        tx.execute("DELETE FROM set_members WHERE set_name=?1", [name])
+            .map_err(database_error)?;
+        for (id, uri) in manifest.entries {
             let playable = tx
                 .query_row(
                     "SELECT playable FROM tracks WHERE id=?1 AND uri=?2",
@@ -2785,10 +2807,51 @@ fn refresh_track_fts(conn: &Connection, track_id: &str) -> Result<()> {
     Ok(())
 }
 
-fn upsert_liked_on(conn: &Connection, item: &IngestItem, added_at: &str) -> Result<()> {
-    let Some(tid) = item.track_id.as_deref() else {
-        return Ok(());
-    };
+fn record_credits_on(conn: &Connection, tid: &str, credits: &[(String, String)]) -> Result<()> {
+    conn.prepare_cached("DELETE FROM track_artists WHERE track_id=?1")
+        .map_err(database_error)?
+        .execute([tid])
+        .map_err(database_error)?;
+    let mut artist = conn
+        .prepare_cached(
+            "INSERT INTO artists(id,name) VALUES (?1,?2)
+         ON CONFLICT(id) DO UPDATE SET name=excluded.name WHERE artists.name=''",
+        )
+        .map_err(database_error)?;
+    let mut link = conn
+        .prepare_cached(
+            "INSERT OR REPLACE INTO track_artists(track_id,artist_id,pos) VALUES (?1,?2,?3)",
+        )
+        .map_err(database_error)?;
+    for (pos, (id, name)) in credits.iter().enumerate() {
+        artist.execute(params![id, name]).map_err(database_error)?;
+        link.execute(params![tid, id, pos as i64])
+            .map_err(database_error)?;
+    }
+    Ok(())
+}
+
+fn record_release_on(conn: &Connection, r: &spoticli_core::model::TrackRelease) -> Result<()> {
+    conn.prepare_cached(
+        "INSERT OR REPLACE INTO track_releases
+         (track_id,album_id,album_type,total_tracks,disc_number,track_number,duration_ms)
+         VALUES (?1,?2,?3,?4,?5,?6,?7)",
+    )
+    .map_err(database_error)?
+    .execute(params![
+        r.track_id,
+        r.album_id,
+        r.album_type,
+        r.total_tracks,
+        r.disc_number,
+        r.track_number,
+        r.duration_ms
+    ])
+    .map_err(database_error)?;
+    Ok(())
+}
+
+fn upsert_track_on(conn: &Connection, tid: &str, item: &IngestItem) -> Result<()> {
     let uri = item
         .uri
         .clone()
@@ -2809,7 +2872,7 @@ fn upsert_liked_on(conn: &Connection, item: &IngestItem, added_at: &str) -> Resu
     .map_err(|err| {
         SpotiError::new(
             ErrorCode::EInternal,
-            format!("prepare upsert liked track failed: {err}"),
+            format!("prepare upsert track failed: {err}"),
         )
     })?
     .execute(params![
@@ -2822,13 +2885,15 @@ fn upsert_liked_on(conn: &Connection, item: &IngestItem, added_at: &str) -> Resu
         item.isrc,
         item.playable.map(i32::from),
     ])
-    .map_err(|err| {
-        SpotiError::new(
-            ErrorCode::EInternal,
-            format!("upsert liked track failed: {err}"),
-        )
-    })?;
-    refresh_track_fts(conn, tid)?;
+    .map_err(|err| SpotiError::new(ErrorCode::EInternal, format!("upsert track failed: {err}")))?;
+    refresh_track_fts(conn, tid)
+}
+
+fn upsert_liked_on(conn: &Connection, item: &IngestItem, added_at: &str) -> Result<()> {
+    let Some(tid) = item.track_id.as_deref() else {
+        return Ok(());
+    };
+    upsert_track_on(conn, tid, item)?;
     conn.prepare_cached("INSERT OR REPLACE INTO liked_tracks (track_id, added_at) VALUES (?1, ?2)")
         .map_err(|err| {
             SpotiError::new(
